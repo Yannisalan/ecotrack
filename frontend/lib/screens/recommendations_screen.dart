@@ -37,7 +37,7 @@ class _RecommendationsScreenState extends State<RecommendationsScreen> {
         : recs.where((r) => r['category'] == _filter).toList();
 
     if (dashboard.loading && recs.isEmpty) {
-      return const Center(child: CircularProgressIndicator());
+      return const HomeSkeleton();
     }
     if (dashboard.error != null && recs.isEmpty) {
       return Center(

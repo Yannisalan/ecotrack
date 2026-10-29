@@ -39,6 +39,7 @@ dependencies:
   provider: ^6.1.5+1
   flutter_secure_storage: ^11.2.0
   google_fonts: ^8.2.1
+  shimmer: ^3.0.0
 
 dev_dependencies:
   flutter_test:

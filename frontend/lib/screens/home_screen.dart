@@ -104,7 +104,7 @@ class _HomeScreenState extends State<HomeScreen> {
     final pillars = _pillars(context, summary);
 
     if (dashboard.loading && summary == null) {
-      return const LoadingState();
+      return const HomeSkeleton();
     }
 
     return RefreshIndicator(

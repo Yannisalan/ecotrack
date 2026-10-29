@@ -107,7 +107,7 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
             if (provider.loading && provider.items.isEmpty)
               const Padding(
                 padding: EdgeInsets.all(40),
-                child: Center(child: CircularProgressIndicator()),
+                child: HomeSkeleton(),
               )
             else if (provider.error != null && provider.items.isEmpty)
               _ErrorState(message: provider.error!, onRetry: provider.load)

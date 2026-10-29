@@ -110,7 +110,7 @@ class GoalsScreen extends StatelessWidget {
           if (goals.loading && goals.goals.isEmpty)
             const Padding(
               padding: EdgeInsets.all(28),
-              child: Center(child: CircularProgressIndicator()),
+              child: HomeSkeleton(),
             )
           else if (goals.error != null && goals.goals.isEmpty)
             EcoCard(

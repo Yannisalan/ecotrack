@@ -63,7 +63,7 @@ class _CalendarView extends StatelessWidget {
             else if (provider.loading && provider.days.isEmpty)
               const Padding(
                 padding: EdgeInsets.all(40),
-                child: Center(child: CircularProgressIndicator()),
+                child: HomeSkeleton(),
               )
             else ...[
               EcoCard(

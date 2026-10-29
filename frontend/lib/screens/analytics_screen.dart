@@ -18,7 +18,7 @@ class AnalyticsScreen extends StatelessWidget {
     final score = dashboard.score;
 
     if (dashboard.loading && summary == null) {
-      return const Center(child: CircularProgressIndicator());
+      return const HomeSkeleton();
     }
     if (dashboard.error != null && summary == null) {
       return _ErrorState(

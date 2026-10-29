@@ -279,6 +279,225 @@ class LoadingState extends StatelessWidget {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Skeleton loaders
+// ---------------------------------------------------------------------------
+class SkeletonBox extends StatelessWidget {
+  const SkeletonBox({
+    super.key,
+    this.width,
+    this.height,
+    this.borderRadius = 8,
+  });
+
+  final double? width;
+  final double? height;
+  final double borderRadius;
+
+  @override
+  Widget build(BuildContext context) {
+    final eco = context.eco;
+    final isDark = eco.brightness == Brightness.dark;
+    final baseColor = isDark ? const Color(0xFF1A2F26) : const Color(0xFFE8F5EE);
+    final highlightColor =
+        isDark ? const Color(0xFF264A3C) : const Color(0xFFF4FFFA);
+
+    return Container(
+      width: width,
+      height: height,
+      decoration: BoxDecoration(
+        color: baseColor,
+        borderRadius: BorderRadius.circular(borderRadius),
+      ),
+    );
+  }
+}
+
+class SkeletonCard extends StatelessWidget {
+  const SkeletonCard({super.key, this.height = 80});
+
+  final double height;
+
+  @override
+  Widget build(BuildContext context) {
+    final eco = context.eco;
+    final isDark = eco.brightness == Brightness.dark;
+    final baseColor = isDark ? const Color(0xFF1A2F26) : const Color(0xFFE8F5EE);
+    final highlightColor =
+        isDark ? const Color(0xFF264A3C) : const Color(0xFFF4FFFA);
+
+    return Container(
+      height: height,
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: eco.surface,
+        borderRadius: BorderRadius.circular(AppTheme.cardRadius),
+        border: Border.all(color: eco.border),
+      ),
+      child: Row(
+        children: [
+          Container(
+            width: 40,
+            height: 40,
+            decoration: BoxDecoration(
+              color: baseColor,
+              borderRadius: BorderRadius.circular(12),
+            ),
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                Container(
+                  height: 12,
+                  width: double.infinity,
+                  decoration: BoxDecoration(
+                    color: baseColor,
+                    borderRadius: BorderRadius.circular(6),
+                  ),
+                ),
+                const SizedBox(height: 8),
+                Container(
+                  height: 10,
+                  width: 120,
+                  decoration: BoxDecoration(
+                    color: baseColor,
+                    borderRadius: BorderRadius.circular(5),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class HomeSkeleton extends StatelessWidget {
+  const HomeSkeleton({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    final eco = context.eco;
+    final baseColor = eco.brightness == Brightness.dark
+        ? const Color(0xFF1A2F26)
+        : const Color(0xFFE8F5EE);
+
+    return ListView(
+      padding: const EdgeInsets.fromLTRB(16, 18, 16, 130),
+      children: [
+        Row(
+          children: [
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Container(
+                    height: 24,
+                    width: 120,
+                    decoration: BoxDecoration(
+                      color: baseColor,
+                      borderRadius: BorderRadius.circular(6),
+                    ),
+                  ),
+                  const SizedBox(height: 6),
+                  Container(
+                    height: 12,
+                    width: 200,
+                    decoration: BoxDecoration(
+                      color: baseColor,
+                      borderRadius: BorderRadius.circular(6),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            Container(
+              height: 40,
+              width: 70,
+              decoration: BoxDecoration(
+                color: baseColor,
+                borderRadius: BorderRadius.circular(999),
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 22),
+        Container(
+          height: 100,
+          decoration: BoxDecoration(
+            color: eco.surface,
+            borderRadius: BorderRadius.circular(AppTheme.cardRadius),
+            border: Border.all(color: eco.border),
+          ),
+        ),
+        const SizedBox(height: 20),
+        Row(
+          children: [
+            Expanded(
+              child: Container(
+                height: 90,
+                decoration: BoxDecoration(
+                  color: eco.surface,
+                  borderRadius: BorderRadius.circular(AppTheme.cardRadius),
+                  border: Border.all(color: eco.border),
+                ),
+              ),
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Container(
+                height: 90,
+                decoration: BoxDecoration(
+                  color: eco.surface,
+                  borderRadius: BorderRadius.circular(AppTheme.cardRadius),
+                  border: Border.all(color: eco.border),
+                ),
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 22),
+        Row(
+          children: List.generate(
+            4,
+            (i) => Expanded(
+              child: Padding(
+                padding: EdgeInsets.only(right: i < 3 ? 8 : 0),
+                child: Container(
+                  height: 80,
+                  decoration: BoxDecoration(
+                    color: eco.surface,
+                    borderRadius: BorderRadius.circular(AppTheme.cardRadius),
+                    border: Border.all(color: eco.border),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+        const SizedBox(height: 22),
+        Container(
+          height: 120,
+          decoration: BoxDecoration(
+            color: eco.surface,
+            borderRadius: BorderRadius.circular(AppTheme.cardRadius),
+            border: Border.all(color: eco.border),
+          ),
+        ),
+        const SizedBox(height: 22),
+        for (int i = 0; i < 3; i++) ...[
+          const SkeletonCard(height: 70),
+          if (i < 2) const SizedBox(height: 8),
+        ],
+      ],
+    );
+  }
+}
+
 class ErrorState extends StatelessWidget {
   const ErrorState({
     super.key,
