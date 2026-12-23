@@ -17,7 +17,8 @@ concurrency:
 jobs:
   backend:
     name: Backend tests and migrations
-    runs-on: ubuntu-latest
+    # Python 3.12.7, the version Render uses, is not built for newer images.
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
 
     services:
