@@ -1,12 +1,15 @@
--- Run once (PostgreSQL has no CREATE DATABASE IF NOT EXISTS).
--- Tables are created automatically by SQLAlchemy when the app starts.
-CREATE DATABASE ecotrack ENCODING 'UTF8';
-
--- Consent columns on `users` (see migrations/2026-10-21_add_terms_consent.sql).
--- Applied automatically at startup; listed here for a fresh manual setup.
-ALTER TABLE users
-    ADD COLUMN IF NOT EXISTS terms_accepted BOOLEAN NOT NULL DEFAULT FALSE;
-ALTER TABLE users
-    ADD COLUMN IF NOT EXISTS terms_accepted_at TIMESTAMP;
-ALTER TABLE users
-    ADD COLUMN IF NOT EXISTS policy_version VARCHAR(20);
+-- Deprecated. The EcoTrack schema is managed exclusively by Alembic.
+--
+-- This file is kept only so old links resolve. Do NOT run it: it used to
+-- describe tables/columns that are now created by migrations, and applying it
+-- by hand can make the live schema diverge from the models.
+--
+-- Create/upgrade the schema with:
+--
+--   cd backend
+--   export FLASK_APP=run.py
+--   export MIGRATION_DATABASE_URL='postgresql://OWNER@HOST/DB'
+--   flask db upgrade
+--
+-- See docs/MIGRATIONS.md for fresh-install, existing-database, role
+-- separation and rollback guidance.

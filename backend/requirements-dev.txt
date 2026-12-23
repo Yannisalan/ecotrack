@@ -1,1 +1,5 @@
-pytest>=8
+# Test and supply-chain tooling. Kept separate from requirements.txt so the
+# production image stays small; CI installs both files.
+-r requirements.txt
+pytest==9.1.1
+pip-audit==2.10.1

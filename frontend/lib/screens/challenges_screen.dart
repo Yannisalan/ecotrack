@@ -41,7 +41,7 @@ class ChallengesScreen extends StatelessWidget {
             if (provider.loading && provider.challenges.isEmpty)
               const Padding(
                 padding: EdgeInsets.all(40),
-                child: HomeSkeleton(),
+                child: HomeSkeleton(embedded: true),
               )
             else if (provider.error != null && provider.challenges.isEmpty)
               _ErrorState(message: provider.error!, onRetry: provider.load)

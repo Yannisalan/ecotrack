@@ -1,22 +1,22 @@
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
+import '../providers/history_provider.dart';
 import '../providers/settings_provider.dart';
 import '../services/activity_api.dart';
 import '../services/api_service.dart';
 import '../services/error_messages.dart';
-import '../services/offline.dart';
 import '../theme/app_theme.dart';
 import '../widgets/eco_meta.dart';
 import '../widgets/eco_widgets.dart';
 
 /// Opens the reference-style bottom sheet for logging one activity.
-/// Returns true when something was saved online, or 'offline' when it was
-/// queued for later sync.
-Future<Object?> showLogActivitySheet(
+/// Returns what the user entered, or null when they closed the sheet. Saving is
+/// left to the caller, so the sheet never waits for the network.
+Future<ActivityDraft?> showLogActivitySheet(
   BuildContext context, {
   String? category,
 }) {
-  return showModalBottomSheet<Object?>(
+  return showModalBottomSheet<ActivityDraft>(
     context: context,
     isScrollControlled: true,
     useSafeArea: true,
@@ -40,7 +40,7 @@ class _LogActivitySheetState extends State<LogActivitySheet> {
   double _quantity = 1;
   DateTime _date = DateTime.now();
   bool _loading = true;
-  bool _saving = false;
+  bool _submitted = false;
   String? _error;
 
   @override
@@ -106,33 +106,21 @@ class _LogActivitySheetState extends State<LogActivitySheet> {
   List<String> get _types =>
       (_options[_category]?['types'] as List?)?.cast<String>() ?? const [];
 
-  Future<void> _save() async {
-    final settings = context.read<SettingsProvider>();
+  void _save() {
+    // A second tap while the sheet closes must not submit twice.
+    if (_submitted) return;
+    _submitted = true;
     final unit = _unit;
-    setState(() {
-      _saving = true;
-      _error = null;
-    });
-    try {
-      final created = await createActivityOrQueue(
-        context.read<ApiService>(),
-        category: _category!,
-        type: _type!,
-        quantity: settings.toBackend(_quantity, unit),
-        date:
-            '${_date.year.toString().padLeft(4, '0')}-'
-            '${_date.month.toString().padLeft(2, '0')}-'
-            '${_date.day.toString().padLeft(2, '0')}',
-      );
-      if (!mounted) return;
-      Navigator.of(context).pop(created == null ? 'offline' : true);
-    } on ApiException catch (e) {
-      if (!mounted) return;
-      setState(() {
-        _error = friendlyError(e);
-        _saving = false;
-      });
-    }
+    Navigator.of(context).pop((
+      category: _category!,
+      type: _type!,
+      quantity: context.read<SettingsProvider>().toBackend(_quantity, unit),
+      unit: unit,
+      date:
+          '${_date.year.toString().padLeft(4, '0')}-'
+          '${_date.month.toString().padLeft(2, '0')}-'
+          '${_date.day.toString().padLeft(2, '0')}',
+    ));
   }
 
   Future<void> _pickDate() async {
@@ -353,22 +341,9 @@ class _LogActivitySheetState extends State<LogActivitySheet> {
                           SizedBox(
                             width: double.infinity,
                             child: FilledButton.icon(
-                              onPressed: (_saving || _type == null)
-                                  ? null
-                                  : _save,
-                              icon: _saving
-                                  ? SizedBox(
-                                      width: 16,
-                                      height: 16,
-                                      child: CircularProgressIndicator(
-                                        strokeWidth: 2,
-                                        color: context.eco.onPrimary,
-                                      ),
-                                    )
-                                  : const Icon(Icons.check, size: 18),
-                              label: Text(
-                                _saving ? 'Saving…' : 'Save Activity',
-                              ),
+                              onPressed: _type == null ? null : _save,
+                              icon: const Icon(Icons.check, size: 18),
+                              label: const Text('Save Activity'),
                             ),
                           ),
                         ],

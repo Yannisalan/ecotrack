@@ -4,10 +4,12 @@ from flask_jwt_extended import JWTManager
 from flask_cors import CORS
 from flask_limiter import Limiter
 from flask_limiter.util import get_remote_address
+from flask_migrate import Migrate
 
 db = SQLAlchemy()
 jwt = JWTManager()
 cors = CORS()
+migrate = Migrate()
 
 
 def rate_limit_key():
@@ -38,6 +40,26 @@ def rate_limit_key():
             except Exception:
                 pass
     return f"ip:{get_remote_address()}"
+
+
+def login_rate_key():
+    """Per-account login throttle, independent of the client IP.
+
+    Hashed so raw addresses are never used as a rate-limit key that could end
+    up in logs or a shared Redis store.
+    """
+    import hashlib
+
+    from flask import request
+
+    email = ""
+    if request.is_json:
+        payload = request.get_json(silent=True) or {}
+        email = str(payload.get("email") or "").strip().lower()
+    if not email:
+        return f"ip:{get_remote_address()}"
+    digest = hashlib.sha256(email.encode("utf-8")).hexdigest()[:32]
+    return f"login:{digest}"
 
 
 

@@ -55,7 +55,10 @@ class NeonCard extends StatelessWidget {
                 ),
               ],
       ),
-      child: child,
+      // A transparent Material sits between the card's colored decoration and
+      // its contents so nested ink-based widgets (ListTile, InkWell) paint
+      // their splashes and tile colors on a surface the decoration cannot hide.
+      child: Material(type: MaterialType.transparency, child: child),
     );
     if (onTap == null) return content;
     return Material(
@@ -299,8 +302,6 @@ class SkeletonBox extends StatelessWidget {
     final eco = context.eco;
     final isDark = eco.brightness == Brightness.dark;
     final baseColor = isDark ? const Color(0xFF1A2F26) : const Color(0xFFE8F5EE);
-    final highlightColor =
-        isDark ? const Color(0xFF264A3C) : const Color(0xFFF4FFFA);
 
     return Container(
       width: width,
@@ -323,8 +324,6 @@ class SkeletonCard extends StatelessWidget {
     final eco = context.eco;
     final isDark = eco.brightness == Brightness.dark;
     final baseColor = isDark ? const Color(0xFF1A2F26) : const Color(0xFFE8F5EE);
-    final highlightColor =
-        isDark ? const Color(0xFF264A3C) : const Color(0xFFF4FFFA);
 
     return Container(
       height: height,
@@ -377,7 +376,12 @@ class SkeletonCard extends StatelessWidget {
 }
 
 class HomeSkeleton extends StatelessWidget {
-  const HomeSkeleton({super.key});
+  const HomeSkeleton({super.key, this.embedded = false});
+
+  /// Set when this skeleton is placed inside an existing scroll view. A nested
+  /// [ListView] would receive unbounded height, so an embedded skeleton lays
+  /// out as a plain [Column] instead.
+  final bool embedded;
 
   @override
   Widget build(BuildContext context) {
@@ -386,9 +390,7 @@ class HomeSkeleton extends StatelessWidget {
         ? const Color(0xFF1A2F26)
         : const Color(0xFFE8F5EE);
 
-    return ListView(
-      padding: const EdgeInsets.fromLTRB(16, 18, 16, 130),
-      children: [
+    final children = <Widget>[
         Row(
           children: [
             Expanded(
@@ -489,11 +491,22 @@ class HomeSkeleton extends StatelessWidget {
           ),
         ),
         const SizedBox(height: 22),
-        for (int i = 0; i < 3; i++) ...[
-          const SkeletonCard(height: 70),
-          if (i < 2) const SizedBox(height: 8),
-        ],
+      for (int i = 0; i < 3; i++) ...[
+        const SkeletonCard(height: 70),
+        if (i < 2) const SizedBox(height: 8),
       ],
+    ];
+
+    if (embedded) {
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: children,
+      );
+    }
+
+    return ListView(
+      padding: const EdgeInsets.fromLTRB(16, 18, 16, 130),
+      children: children,
     );
   }
 }
@@ -921,7 +934,14 @@ class NeonAppBar extends StatelessWidget implements PreferredSizeWidget {
 }
 
 /// Token-aware snackbar helper.
-void ecoSnack(BuildContext context, String message, {bool error = false}) {
+/// [onRetry] adds a "Retry" action. The message then stays until it is used or
+/// closed, because it is the only way back to what the user entered.
+void ecoSnack(
+  BuildContext context,
+  String message, {
+  bool error = false,
+  VoidCallback? onRetry,
+}) {
   final eco = context.eco;
   final bg = error ? eco.danger : eco.snackBackground;
   final fg = error ? Colors.white : eco.snackForeground;
@@ -931,6 +951,17 @@ void ecoSnack(BuildContext context, String message, {bool error = false}) {
       SnackBar(
         content: Text(message, style: TextStyle(color: fg)),
         backgroundColor: bg,
+        action: onRetry == null
+            ? null
+            : SnackBarAction(label: 'Retry', textColor: fg, onPressed: onRetry),
+        showCloseIcon: onRetry != null,
+        closeIconColor: fg,
       ),
     );
+}
+
+/// Shows the error message a mutation resolves to, if any.
+Future<void> showIfFailed(BuildContext context, Future<String?> result) async {
+  final error = await result;
+  if (error != null && context.mounted) ecoSnack(context, error, error: true);
 }

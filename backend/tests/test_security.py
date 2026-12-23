@@ -90,7 +90,9 @@ def test_env_example_has_no_real_secret():
     """The committed template must carry placeholders, never real values."""
     from pathlib import Path
 
-    example = Path(__file__).resolve().parent.parent / ".env.example"
+    import config
+
+    example = Path(config.__file__).resolve().parent / ".env.example"
     text = example.read_text(encoding="utf-8")
     assert "JWT_SECRET_KEY=" in text
     for line in text.splitlines():
@@ -331,7 +333,10 @@ def test_reset_token_is_single_use(client):
 
 
 def test_forgot_password_never_leaks_account_existence():
+    from conftest import init_test_db
+
     app = create_app(_NoEchoConfig)
+    init_test_db(app)
 
     with app.test_client() as client:
         register(client)
@@ -417,7 +422,10 @@ def test_change_password(client):
 
 
 def test_login_rate_limit():
+    from conftest import init_test_db
+
     app = create_app(_LimitConfig)
+    init_test_db(app)
 
     with app.test_client() as client:
         register(client, email="rl@b.com")

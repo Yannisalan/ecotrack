@@ -1,59 +1,54 @@
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
-import '../services/activity_api.dart';
-import '../services/api_service.dart';
-import '../services/error_messages.dart';
+import '../providers/history_provider.dart';
 import '../providers/settings_provider.dart';
 import '../theme/app_theme.dart';
 import '../widgets/eco_meta.dart';
 import '../widgets/eco_widgets.dart';
 import 'log_activity_screen.dart';
 
+/// What the user chose to do with an activity.
+sealed class ActivityAction {
+  const ActivityAction();
+}
+
+class EditActivity extends ActivityAction {
+  const EditActivity(this.draft);
+  final ActivityDraft draft;
+}
+
+class DeleteActivity extends ActivityAction {
+  const DeleteActivity();
+}
+
 /// Read-only detail of one logged activity with edit + delete actions.
-/// Returns true when the activity was changed or removed.
-Future<bool?> showActivityDetailSheet(
+/// Returns the confirmed action for the caller to carry out, or null.
+Future<ActivityAction?> showActivityDetailSheet(
   BuildContext context, {
   required Map<String, dynamic> activity,
-  required Future<void> Function() onChanged,
 }) {
-  return showModalBottomSheet<bool>(
+  return showModalBottomSheet<ActivityAction>(
     context: context,
     isScrollControlled: true,
     useSafeArea: true,
-    builder: (_) => _ActivityDetailSheet(
-      activity: activity,
-      onChanged: onChanged,
-    ),
+    builder: (_) => _ActivityDetailSheet(activity: activity),
   );
 }
 
-class _ActivityDetailSheet extends StatefulWidget {
-  const _ActivityDetailSheet({required this.activity, required this.onChanged});
+class _ActivityDetailSheet extends StatelessWidget {
+  const _ActivityDetailSheet({required this.activity});
 
   final Map<String, dynamic> activity;
-  final Future<void> Function() onChanged;
 
-  @override
-  State<_ActivityDetailSheet> createState() => _ActivityDetailSheetState();
-}
-
-class _ActivityDetailSheetState extends State<_ActivityDetailSheet> {
-  bool _busy = false;
-
-  Future<void> _edit() async {
-    final changed = await Navigator.of(context).push<bool>(
-      MaterialPageRoute(
-        builder: (_) => LogActivityScreen(existing: widget.activity),
-      ),
+  Future<void> _edit(BuildContext context) async {
+    final draft = await Navigator.of(context).push<ActivityDraft>(
+      MaterialPageRoute(builder: (_) => LogActivityScreen(existing: activity)),
     );
-    if (changed == true) {
-      await widget.onChanged();
-      if (!mounted) return;
-      Navigator.of(context).pop(true);
-    }
+    if (draft == null || !context.mounted) return;
+    Navigator.of(context).pop(EditActivity(draft));
   }
 
-  Future<void> _delete() async {
+  Future<void> _delete(BuildContext context) async {
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (dialogContext) => AlertDialog(
@@ -74,28 +69,15 @@ class _ActivityDetailSheetState extends State<_ActivityDetailSheet> {
         ],
       ),
     );
-    if (confirmed != true || !mounted) return;
-
-    setState(() => _busy = true);
-    try {
-      await context.read<ApiService>().deleteActivity(
-        (widget.activity['id'] as num).toInt(),
-      );
-      await widget.onChanged();
-      if (!mounted) return;
-      Navigator.of(context).pop(true);
-    } on ApiException catch (e) {
-      if (!mounted) return;
-      setState(() => _busy = false);
-      ecoSnack(context, friendlyError(e), error: true);
-    }
+    if (confirmed != true || !context.mounted) return;
+    Navigator.of(context).pop(const DeleteActivity());
   }
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final settings = context.watch<SettingsProvider>();
-    final a = widget.activity;
+    final a = activity;
     final meta = ecoCategory(a['category'] as String?);
     final unit = a['unit'] as String?;
     final quantity = settings.toDisplay(
@@ -174,7 +156,7 @@ class _ActivityDetailSheetState extends State<_ActivityDetailSheet> {
               children: [
                 Expanded(
                   child: OutlinedButton.icon(
-                    onPressed: _busy ? null : _edit,
+                    onPressed: () => _edit(context),
                     icon: const Icon(Icons.edit_outlined, size: 18),
                     label: const Text('Edit'),
                   ),
@@ -185,17 +167,8 @@ class _ActivityDetailSheetState extends State<_ActivityDetailSheet> {
                     style: FilledButton.styleFrom(
                       backgroundColor: context.eco.danger,
                     ),
-                    onPressed: _busy ? null : _delete,
-                    icon: _busy
-                        ? const SizedBox(
-                            width: 16,
-                            height: 16,
-                            child: CircularProgressIndicator(
-                              strokeWidth: 2,
-                              color: Colors.white,
-                            ),
-                          )
-                        : const Icon(Icons.delete_outline, size: 18),
+                    onPressed: () => _delete(context),
+                    icon: const Icon(Icons.delete_outline, size: 18),
                     label: const Text('Delete'),
                   ),
                 ),

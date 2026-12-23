@@ -8,6 +8,7 @@ from flask_jwt_extended import jwt_required, get_jwt_identity
 from .factors import UNITS
 from .models import Activity
 from .stats import get_stats, PERIOD_DAYS, GOOD_DAILY_CO2, POOR_DAILY_CO2
+from .timeutil import today_for_user
 
 reports_bp = Blueprint('reports', __name__, url_prefix='/api/reports')
 
@@ -22,7 +23,7 @@ def _period_window():
     if period not in PERIOD_DAYS:
         return None, "period must be 'week' or 'month'"
     days = PERIOD_DAYS[period]
-    end = date.today()
+    end = today_for_user(_uid())
     return (period, end - timedelta(days=days - 1), end), None
 
 
@@ -80,7 +81,7 @@ def _build_pdf(lines):
 @jwt_required()
 def monthly():
     uid = _uid()
-    now = date.today()
+    now = today_for_user(uid)
     start = date(now.year, now.month, 1)
     if now.month == 12:
         end = date(now.year + 1, 1, 1) - timedelta(days=1)

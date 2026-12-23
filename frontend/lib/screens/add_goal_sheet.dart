@@ -5,13 +5,41 @@ import '../theme/app_theme.dart';
 import '../widgets/eco_meta.dart';
 import '../widgets/eco_widgets.dart';
 
-/// Reference "New target" modal, wired to POST /api/goals.
-Future<bool?> showAddGoalSheet(BuildContext context) {
-  return showModalBottomSheet<bool>(
+typedef _GoalDraft = ({
+  String title,
+  String metric,
+  double targetValue,
+  String? unit,
+  String? endDate,
+});
+
+/// Reference "New target" modal, wired to POST /api/goals. The goal appears as
+/// soon as the sheet closes and is saved in the background.
+Future<void> showAddGoalSheet(BuildContext context) async {
+  final draft = await showModalBottomSheet<_GoalDraft>(
     context: context,
     isScrollControlled: true,
     useSafeArea: true,
     builder: (_) => const _AddGoalSheet(),
+  );
+  if (draft != null && context.mounted) await _create(context, draft);
+}
+
+Future<void> _create(BuildContext context, _GoalDraft draft) async {
+  if (!context.mounted) return; // "Retry" can outlive the screen
+  final error = await context.read<GoalsProvider>().create(
+    title: draft.title,
+    metric: draft.metric,
+    targetValue: draft.targetValue,
+    unit: draft.unit,
+    endDate: draft.endDate,
+  );
+  if (error == null || !context.mounted) return;
+  ecoSnack(
+    context,
+    '"${draft.title}" was not saved. $error',
+    error: true,
+    onRetry: () => _create(context, draft),
   );
 }
 
@@ -43,7 +71,7 @@ class _AddGoalSheetState extends State<_AddGoalSheet> {
   final _target = TextEditingController();
   _GoalMetric _metric = _metrics.first;
   DateTime? _endDate;
-  bool _saving = false;
+  bool _submitted = false;
   String? _error;
 
   @override
@@ -53,7 +81,9 @@ class _AddGoalSheetState extends State<_AddGoalSheet> {
     super.dispose();
   }
 
-  Future<void> _save() async {
+  void _save() {
+    // A second tap while the sheet closes must not submit twice.
+    if (_submitted) return;
     final title = _title.text.trim();
     final target = double.tryParse(_target.text.trim());
     if (title.isEmpty) {
@@ -64,11 +94,8 @@ class _AddGoalSheetState extends State<_AddGoalSheet> {
       setState(() => _error = 'Target must be a positive number.');
       return;
     }
-    setState(() {
-      _saving = true;
-      _error = null;
-    });
-    final error = await context.read<GoalsProvider>().create(
+    _submitted = true;
+    Navigator.of(context).pop((
       title: title,
       metric: _metric.value,
       targetValue: target,
@@ -78,16 +105,7 @@ class _AddGoalSheetState extends State<_AddGoalSheet> {
           : '${_endDate!.year.toString().padLeft(4, '0')}-'
                 '${_endDate!.month.toString().padLeft(2, '0')}-'
                 '${_endDate!.day.toString().padLeft(2, '0')}',
-    );
-    if (!mounted) return;
-    if (error != null) {
-      setState(() {
-        _error = error;
-        _saving = false;
-      });
-      return;
-    }
-    Navigator.of(context).pop(true);
+    ));
   }
 
   @override
@@ -223,18 +241,9 @@ class _AddGoalSheetState extends State<_AddGoalSheet> {
               SizedBox(
                 width: double.infinity,
                 child: FilledButton.icon(
-                  onPressed: _saving ? null : _save,
-                  icon: _saving
-                      ? SizedBox(
-                          width: 16,
-                          height: 16,
-                          child: CircularProgressIndicator(
-                            strokeWidth: 2,
-                            color: context.eco.onPrimary,
-                          ),
-                        )
-                      : const Icon(Icons.flag_outlined, size: 18),
-                  label: Text(_saving ? 'Saving…' : 'Create Goal'),
+                  onPressed: _save,
+                  icon: const Icon(Icons.flag_outlined, size: 18),
+                  label: const Text('Create Goal'),
                 ),
               ),
             ],

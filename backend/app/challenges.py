@@ -2,14 +2,17 @@ from flask import Blueprint, jsonify
 from flask_jwt_extended import jwt_required, get_jwt_identity
 
 from .challenge_engine import (
+    award_challenges,
     completed_count,
-    evaluate_challenges,
     history,
+    lock_progress,
     points_ledger,
     summary,
     total_points,
 )
 from .engagement import evaluate
+from .snapshot import load_snapshot
+from .timeutil import today_for_user
 
 challenges_bp = Blueprint('challenges', __name__, url_prefix='/api/challenges')
 
@@ -24,13 +27,16 @@ def list_challenges():
     """Current daily/weekly challenges with live progress and points.
 
     Re-evaluates on read so completing a target is reflected (and rewarded)
-    immediately; ``evaluate_challenges`` is idempotent per period.
+    immediately; ``award_challenges`` is idempotent per period.
     """
     uid = _uid()
-    evaluate_challenges(uid)
-    evaluate(uid)
+    today = today_for_user(uid)
+    lock_progress(uid)
+    snapshot = load_snapshot(uid)
+    award_challenges(uid, snapshot, today)
+    evaluate(uid, snapshot, today)
     return jsonify(
-        challenges=summary(uid),
+        challenges=summary(uid, today, snapshot),
         points=total_points(uid),
         completed_total=completed_count(uid),
         history=history(uid, limit=10),

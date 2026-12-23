@@ -5,6 +5,7 @@ from sqlalchemy import func
 from .extensions import db
 from .models import Activity
 from .factors import FACTORS, UNITS
+from .timeutil import today_for_user
 
 stats_bp = Blueprint("stats", __name__, url_prefix="/api/stats")
 
@@ -26,7 +27,7 @@ def _window():
     if period not in PERIOD_DAYS:
         return None, None, None, "period must be 'week' or 'month'"
     days = PERIOD_DAYS[period]
-    end = date.today()
+    end = today_for_user(_uid())
     start = end - timedelta(days=days - 1)
     return period, start, end, None
 
@@ -37,24 +38,48 @@ def get_stats(user_id, start, end):
 
 def _collect(user_id, start, end):
     """Aggregate this user's activities in [start, end]."""
-    by_type = (
+    return _collect_windows(user_id, [(start, end)])[0]
+
+
+def _collect_windows(user_id, windows):
+    """Aggregate several date windows from a single grouped query.
+
+    Returns one ``(by_category, daily, total, active_days)`` tuple per
+    ``(start, end)`` window, in order.
+    """
+    rows = (
         db.session.query(
+            Activity.date,
             Activity.category,
             Activity.type,
             func.sum(Activity.quantity),
             func.sum(Activity.co2_kg),
             func.count(Activity.id),
         )
-        .filter(Activity.user_id == user_id, Activity.date >= start, Activity.date <= end)
-        .group_by(Activity.category, Activity.type)
+        .filter(
+            Activity.user_id == user_id,
+            Activity.date >= min(start for start, _ in windows),
+            Activity.date <= max(end for _, end in windows),
+        )
+        .group_by(Activity.date, Activity.category, Activity.type)
         .all()
     )
-    per_day = dict(
-        db.session.query(Activity.date, func.sum(Activity.co2_kg))
-        .filter(Activity.user_id == user_id, Activity.date >= start, Activity.date <= end)
-        .group_by(Activity.date)
-        .all()
-    )
+    return [_summarise(rows, start, end) for start, end in windows]
+
+
+def _summarise(rows, start, end):
+    """Build one window's totals from per-day, per-type rows."""
+    per_type = {}
+    per_day = {}
+    for day, category, type_, qty, co2, count in rows:
+        if not start <= day <= end:
+            continue
+        entry = per_type.setdefault((category, type_), [0.0, 0.0, 0])
+        entry[0] += float(qty or 0)
+        entry[1] += float(co2 or 0)
+        entry[2] += int(count)
+        per_day[day] = per_day.get(day, 0.0) + float(co2 or 0)
+    by_type = [(*key, *values) for key, values in per_type.items()]
 
     by_category = {
         cat: {"co2_kg": 0.0, "quantity": 0.0, "unit": UNITS[cat], "entries": 0, "by_type": {}}
@@ -248,7 +273,11 @@ def _build():
     period, start, end, err = _window()
     if err:
         return None, err
-    by_category, daily, total, active_days = _collect(_uid(), start, end)
+    return _summary_payload(period, start, end, _collect(_uid(), start, end)), None
+
+
+def _summary_payload(period, start, end, collected):
+    by_category, daily, total, active_days = collected
     return {
         "period": period,
         "start": start.isoformat(),
@@ -258,7 +287,7 @@ def _build():
         "total_co2_kg": total,
         "by_category": by_category,
         "daily": daily,
-    }, None
+    }
 
 
 @stats_bp.get("/summary")
@@ -276,12 +305,41 @@ def score():
     data, err = _build()
     if err:
         return jsonify(error=err), 400
+    return jsonify(_score_payload(data))
+
+
+def _score_payload(data):
     sc = _eco_score(data["total_co2_kg"], data["active_days"])
+    return {
+        "period": data["period"],
+        "start": data["start"],
+        "end": data["end"],
+        "total_co2_kg": data["total_co2_kg"],
+        "eco_score": sc,
+        "explanation": _explanation(data["by_category"], data["total_co2_kg"], sc),
+    }
+
+
+@stats_bp.get("/dashboard")
+@jwt_required()
+def dashboard():
+    """Everything the dashboard shows, in one request and one query.
+
+    Each section is identical to the body of its dedicated endpoint
+    (``summary``, ``score``, ``recommendations``, ``compare``), which all stay
+    available.
+    """
+    period, start, end, err = _window()
+    if err:
+        return jsonify(error=err), 400
+    windows = _compare_windows(period, end)
+    current, previous = _collect_windows(_uid(), windows)
+    data = _summary_payload(period, start, end, current)
     return jsonify(
-        period=data["period"], start=data["start"], end=data["end"],
-        total_co2_kg=data["total_co2_kg"],
-        eco_score=sc,
-        explanation=_explanation(data["by_category"], data["total_co2_kg"], sc),
+        summary=data,
+        score=_score_payload(data),
+        recommendations=_recommendations_payload(data),
+        compare=_compare_payload(period, windows, current, previous),
     )
 
 
@@ -292,15 +350,24 @@ def compare():
     period = (request.args.get("period") or "week").strip().lower()
     if period not in PERIOD_DAYS:
         return jsonify(error="period must be week or month"), 400
-    span = PERIOD_DAYS[period]
-    cur_end = date.today()
-    cur_start = cur_end - timedelta(days=span - 1)
-    prev_end = cur_start - timedelta(days=1)
-    prev_start = prev_end - timedelta(days=span - 1)
-
     uid = _uid()
-    cur_bc, _, cur_total, cur_active = _collect(uid, cur_start, cur_end)
-    prev_bc, _, prev_total, prev_active = _collect(uid, prev_start, prev_end)
+    windows = _compare_windows(period, today_for_user(uid))
+    current, previous = _collect_windows(uid, windows)
+    return jsonify(_compare_payload(period, windows, current, previous))
+
+
+def _compare_windows(period, today):
+    """``[(start, end)]`` for the current window and the one before it."""
+    span = PERIOD_DAYS[period]
+    cur_start = today - timedelta(days=span - 1)
+    prev_end = cur_start - timedelta(days=1)
+    return [(cur_start, today), (prev_end - timedelta(days=span - 1), prev_end)]
+
+
+def _compare_payload(period, windows, current, previous):
+    (cur_start, cur_end), (prev_start, prev_end) = windows
+    cur_bc, _, cur_total, cur_active = current
+    prev_bc, _, prev_total, prev_active = previous
 
     by_category = {}
     for cat in FACTORS:
@@ -313,23 +380,23 @@ def compare():
             "pct": round((a - b) / b * 100, 1) if b > 0 else None,
         }
 
-    return jsonify(
-        period=period,
-        current={
+    return {
+        "period": period,
+        "current": {
             "start": cur_start.isoformat(), "end": cur_end.isoformat(),
             "total_co2_kg": cur_total, "active_days": cur_active,
             "eco_score": _eco_score(cur_total, cur_active),
         },
-        previous={
+        "previous": {
             "start": prev_start.isoformat(), "end": prev_end.isoformat(),
             "total_co2_kg": prev_total, "active_days": prev_active,
             "eco_score": _eco_score(prev_total, prev_active),
         },
-        total_delta_kg=round(cur_total - prev_total, 3),
-        total_change_pct=(round((cur_total - prev_total) / prev_total * 100, 1)
-                          if prev_total > 0 else None),
-        by_category=by_category,
-    )
+        "total_delta_kg": round(cur_total - prev_total, 3),
+        "total_change_pct": (round((cur_total - prev_total) / prev_total * 100, 1)
+                             if prev_total > 0 else None),
+        "by_category": by_category,
+    }
 
 
 @stats_bp.get("/recommendations")
@@ -338,13 +405,18 @@ def recommendations():
     data, err = _build()
     if err:
         return jsonify(error=err), 400
+    return jsonify(_recommendations_payload(data))
+
+
+def _recommendations_payload(data):
     sc = _eco_score(data["total_co2_kg"], data["active_days"])
-    return jsonify(
-        period=data["period"],
-        recommendations=_recommendations(
+    return {
+        "period": data["period"],
+        "recommendations": _recommendations(
             data["by_category"], data["total_co2_kg"], data["active_days"], sc
         ),
-    )
+    }
+
 
 @stats_bp.get("/streak")
 @jwt_required()
@@ -357,7 +429,10 @@ def streak():
     """
     from .engagement import streak_from_days, _logged_days
 
-    current, longest = streak_from_days(_logged_days(_uid()))
+    uid = _uid()
+    current, longest = streak_from_days(
+        _logged_days(uid), today=today_for_user(uid)
+    )
     return jsonify(current_streak=current, longest_streak=longest)
 
 
@@ -375,10 +450,11 @@ def score_history():
 def calendar():
     """Per-day footprint for a calendar month (heatmap + day drill-down).
 
-    ``?month=YYYY-MM`` (defaults to the current month). Uses server-local
+    ``?month=YYYY-MM`` (defaults to the current month). Uses the user's local
     calendar dates, consistent with activities and streaks.
     """
-    raw = request.args.get("month") or date.today().strftime("%Y-%m")
+    uid = _uid()
+    raw = request.args.get("month") or today_for_user(uid).strftime("%Y-%m")
     try:
         year, month = (int(part) for part in raw.split("-"))
         start = date(year, month, 1)
@@ -388,24 +464,22 @@ def calendar():
         return jsonify(error="Please choose a valid month and try again."), 400
     end = date(year + (month // 12), (month % 12) + 1, 1) - timedelta(days=1)
 
-    uid = _uid()
-    agg = {
-        d: (float(co2 or 0), int(n))
-        for d, co2, n in db.session.query(
-            Activity.date, func.sum(Activity.co2_kg), func.count(Activity.id)
+    agg = {}
+    days_cat = {}
+    for d, category, co2, count in (
+        db.session.query(
+            Activity.date,
+            Activity.category,
+            func.sum(Activity.co2_kg),
+            func.count(Activity.id),
         )
         .filter(Activity.user_id == uid, Activity.date >= start, Activity.date <= end)
-        .group_by(Activity.date)
-        .all()
-    }
-    days_cat = {}
-    for d, cat in (
-        db.session.query(Activity.date, Activity.category)
-        .filter(Activity.user_id == uid, Activity.date >= start, Activity.date <= end)
-        .distinct()
+        .group_by(Activity.date, Activity.category)
         .all()
     ):
-        days_cat.setdefault(d, set()).add(cat)
+        total, entries = agg.get(d, (0.0, 0))
+        agg[d] = (total + float(co2 or 0), entries + int(count))
+        days_cat.setdefault(d, set()).add(category)
 
     days = []
     d = start
@@ -430,19 +504,20 @@ def grove():
     uid = _uid()
     from app.models import Activity, Goal
 
-    logged_days = (
-        db.session.query(func.count(func.distinct(Activity.date)))
-        .filter(Activity.user_id == uid)
-        .scalar()
-        or 0
+    completed_goals = (
+        db.session.query(func.count(Goal.id))
+        .filter(Goal.user_id == uid, Goal.status == "completed")
+        .scalar_subquery()
     )
-    activities = Activity.query.filter_by(user_id=uid).count()
-    goals = Goal.query.filter_by(user_id=uid, status="completed").count()
-    total_co2 = (
-        db.session.query(func.coalesce(func.sum(Activity.co2_kg), 0.0))
+    logged_days, activities, total_co2, goals = (
+        db.session.query(
+            func.count(func.distinct(Activity.date)),
+            func.count(Activity.id),
+            func.coalesce(func.sum(Activity.co2_kg), 0.0),
+            completed_goals,
+        )
         .filter(Activity.user_id == uid)
-        .scalar()
-        or 0.0
+        .one()
     )
 
     # Cap trees to keep UI lightweight (reference uses 12 max)

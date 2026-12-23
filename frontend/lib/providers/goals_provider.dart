@@ -1,86 +1,118 @@
-import 'package:flutter/foundation.dart';
+import 'dart:async';
+
 import '../services/api_service.dart';
 import '../services/error_messages.dart';
 import '../services/goals_api.dart';
+import '../services/optimistic_list.dart';
+import 'safe_notifier.dart';
 
-class GoalsProvider extends ChangeNotifier {
+class GoalsProvider extends SafeNotifier {
   final ApiService api;
   GoalsProvider(this.api);
 
-  List<Map<String, dynamic>> goals = [];
+  late final _list = OptimisticList(notifyListeners);
   bool loading = false;
   String? error;
 
-  List<Map<String, dynamic>> get active =>
-      goals.where((g) => g['status'] != 'completed').toList();
-  List<Map<String, dynamic>> get completed =>
-      goals.where((g) => g['status'] == 'completed').toList();
+  int _requestId = 0;
+
+  List<Map<String, dynamic>> get goals => _list.items;
+
+  List<Map<String, dynamic>> _withStatus(String status) =>
+      goals.where((g) => g['status'] == status).toList();
+
+  List<Map<String, dynamic>> get active => _withStatus('active');
+  List<Map<String, dynamic>> get completed => _withStatus('completed');
+  List<Map<String, dynamic>> get expired => _withStatus('expired');
 
   Future<void> load() async {
+    final id = ++_requestId;
     loading = true;
     error = null;
     notifyListeners();
     try {
-      goals = await api.listGoals();
+      while (true) {
+        final revision = _list.revision;
+        final loaded = await api.listGoals();
+        if (id != _requestId) return; // a newer load replaced this one
+        // Ask again if a change was confirmed while this was in flight.
+        if (_list.replace(loaded, ifRevision: revision)) break;
+      }
     } on ApiException catch (e) {
+      if (id != _requestId) return;
       error = friendlyError(e);
     }
     loading = false;
     notifyListeners();
   }
 
+  /// Shows the goal immediately. Returns null once saved, or an error message
+  /// after the goal has been taken back out of the list.
   Future<String?> create({
     required String title,
     required String metric,
     required double targetValue,
     String? unit,
     String? endDate,
-  }) async {
-    try {
-      final goal = await api.createGoal(
-        title: title,
-        metric: metric,
-        targetValue: targetValue,
-        unit: unit,
-        endDate: endDate,
-      );
-      goals = [...goals, goal];
-      notifyListeners();
-      return null;
-    } on ApiException catch (e) {
-      return friendlyError(e);
-    }
+  }) {
+    final draft = <String, dynamic>{
+      'id': _list.temporaryId(),
+      'title': title,
+      'metric': metric,
+      'target_value': targetValue,
+      'current_value': 0,
+      'progress': 0.0,
+      'unit': unit,
+      'end_date': endDate,
+      'direction': const {'transport', 'activities'}.contains(metric)
+          ? 'at_least'
+          : 'at_most',
+      'status': 'active',
+    };
+    return _run(
+      () => _list.mutate<Map<String, dynamic>>(
+        preview: (goals) => [...goals, draft],
+        request: () => api.createGoal(
+          title: title,
+          metric: metric,
+          targetValue: targetValue,
+          unit: unit,
+          endDate: endDate,
+        ),
+        confirm: (goals, goal) => [
+          ...withoutId(goals, (goal['id'] as num).toInt()),
+          goal,
+        ],
+      ),
+    );
   }
 
-  Future<String?> update(int id, Map<String, dynamic> patch) async {
+  Future<String?> update(int id, Map<String, dynamic> patch) => _run(
+    () => _list.mutate<Map<String, dynamic>>(
+      key: id,
+      preview: (goals) => patchId(goals, id, patch),
+      request: () => api.updateGoal(id, patch),
+      confirm: (goals, goal) => patchId(goals, id, goal),
+    ),
+  );
+
+  Future<String?> remove(int id) => _run(
+    () => _list.mutate(
+      key: id,
+      preview: (goals) => withoutId(goals, id),
+      request: () => deleteIfPresent(() => api.deleteGoal(id)),
+      confirm: (goals, _) => withoutId(goals, id),
+    ),
+  );
+
+  Future<String?> _run(Future<void> Function() mutation) async {
     try {
-      final updated = await api.updateGoal(id, patch);
-      goals = goals.map((g) => g['id'] == id ? updated : g).toList();
-      notifyListeners();
+      await mutation();
       return null;
     } on ApiException catch (e) {
-      return friendlyError(e);
-    }
-  }
-
-  Future<String?> adjust(int id, double delta) async {
-    final goal = goals.firstWhere((g) => g['id'] == id);
-    final next = ((goal['current_value'] as num?)?.toDouble() ?? 0) + delta;
-    return update(id, {
-      'current_value': next < 0 ? 0 : next,
-    });
-  }
-
-  Future<String?> setStatus(int id, String status) =>
-      update(id, {'status': status});
-
-  Future<String?> remove(int id) async {
-    try {
-      await api.deleteGoal(id);
-      goals = goals.where((g) => g['id'] != id).toList();
-      notifyListeners();
-      return null;
-    } on ApiException catch (e) {
+      // After a timeout the server may have applied the change anyway, so
+      // check instead of trusting the rolled-back list.
+      if (e.isNetworkError) unawaited(load());
       return friendlyError(e);
     }
   }

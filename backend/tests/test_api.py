@@ -1,6 +1,7 @@
 from datetime import date, timedelta
 
 import pytest
+from conftest import init_test_db
 
 from conftest import add_activity, register
 
@@ -46,11 +47,13 @@ def test_register_duplicate_keeps_the_rate_limit(client):
     """Anti-enumeration must not weaken the rate limit."""
     from app import create_app
     from config import Config
+    from conftest import init_test_db
 
     class _LimitConfig(Config):
         RATELIMIT_ENABLED = True
 
     app = create_app(_LimitConfig)
+    init_test_db(app)
     with app.test_client() as c:
         first = c.post(
             "/api/auth/register",
@@ -428,26 +431,42 @@ def test_streak_requires_auth(client):
 def test_goal_crud(client, auth):
     r = client.post('/api/goals', json={
         'title': 'Cycle 50 km', 'metric': 'transport',
-        'target_value': 50, 'unit': 'km',
+        'target_value': 50,
     }, headers=auth)
     assert r.status_code == 201
-    gid = r.get_json()['id']
+    goal = r.get_json()
+    gid = goal['id']
+    assert goal['unit'] == 'km' and goal['current_value'] == 0
+    assert goal['status'] == 'active'
 
     goals = client.get('/api/goals', headers=auth).get_json()
     assert len(goals) == 1 and goals[0]['target_value'] == 50
     assert goals[0]['status'] == 'active'
 
+    # Progress and status are server-owned and cannot be injected.
     p = client.patch(f'/api/goals/{gid}',
                      json={'current_value': 20, 'status': 'completed'},
                      headers=auth)
-    assert p.status_code == 200
-    j = p.get_json()
-    assert j['current_value'] == 20 and j['status'] == 'completed'
-
+    assert p.status_code == 400
     bad = client.patch(f'/api/goals/{gid}', json={'status': 'weird'}, headers=auth)
     assert bad.status_code == 400
     bad2 = client.patch(f'/api/goals/{gid}', json={'current_value': -1}, headers=auth)
     assert bad2.status_code == 400
+
+    # A title edit is allowed and does not affect measured progress.
+    ok = client.patch(f'/api/goals/{gid}', json={'title': 'Cycle 60 km'}, headers=auth)
+    assert ok.status_code == 200 and ok.get_json()['title'] == 'Cycle 60 km'
+
+    # Progress is computed from logged activities.
+    add_activity(client, auth, category='transport', type_='bus', quantity=30)
+    goal = client.get('/api/goals', headers=auth).get_json()[0]
+    assert goal['current_value'] == 30 and goal['status'] == 'active'
+    assert goal['progress'] == 0.6
+
+    add_activity(client, auth, category='transport', type_='bus', quantity=25)
+    goal = client.get('/api/goals', headers=auth).get_json()[0]
+    assert goal['current_value'] == 55
+    assert goal['status'] == 'completed'
 
     assert client.delete(f'/api/goals/{gid}', headers=auth).status_code == 200
     assert client.get('/api/goals', headers=auth).get_json() == []
@@ -459,12 +478,23 @@ def test_goal_create_validation(client, auth):
     assert client.post('/api/goals', json={'title': 'x', 'target_value': 0},
                        headers=auth).status_code == 400
     assert client.post('/api/goals', headers=auth).status_code == 400
+    # Unknown metrics and malformed dates are rejected, never 500.
+    assert client.post('/api/goals', json={'title': 'x', 'target_value': 1,
+                                           'metric': 'bananas'},
+                       headers=auth).status_code == 400
+    assert client.post('/api/goals', json={'title': 'x', 'target_value': 1,
+                                           'start_date': 'not-a-date'},
+                       headers=auth).status_code == 400
+    assert client.post('/api/goals', json={'title': 'x', 'target_value': 1,
+                                           'start_date': '2026-10-10',
+                                           'end_date': '2026-10-01'},
+                       headers=auth).status_code == 400
 
 
 def test_goals_are_per_user(client, auth, other_auth):
     gid = client.post('/api/goals', json={'title': 'x', 'target_value': 1},
                       headers=auth).get_json()['id']
-    assert client.patch(f'/api/goals/{gid}', json={'current_value': 5},
+    assert client.patch(f'/api/goals/{gid}', json={'title': 'stolen'},
                         headers=other_auth).status_code == 404
     assert client.delete(f'/api/goals/{gid}', headers=other_auth).status_code == 404
     assert client.get('/api/goals', headers=other_auth).get_json() == []
@@ -474,10 +504,17 @@ def test_goals_are_per_user(client, auth, other_auth):
 
 def test_delete_account(client, auth):
     add_activity(client, auth)
-    r = client.delete('/api/auth/account', headers=auth)
+    # A stolen access token alone must not destroy the account.
+    assert client.delete('/api/auth/account', headers=auth).status_code == 400
+    wrong = client.delete('/api/auth/account', json={'password': 'wrong-pass'},
+                          headers=auth)
+    assert wrong.status_code == 400
+    r = client.delete('/api/auth/account', json={'password': 'secret123'},
+                      headers=auth)
     assert r.status_code == 200
     assert r.get_json()['message'] == 'Account deleted'
-    assert client.get('/api/auth/me', headers=auth).status_code == 404
+    # Deleted users are unauthenticated, not "not found" resources.
+    assert client.get('/api/auth/me', headers=auth).status_code == 401
 
 
 # -------------------------------------------------------- achievements
@@ -532,12 +569,13 @@ def test_logged_days_achievement(client, auth):
 
 def test_goal_setter_and_completion(client, auth):
     assert not _earned(client, auth, 'goal_setter')
-    r = client.post('/api/goals', json={'title': 'Cycle more', 'target_value': 50,
-                                        'metric': 'transport', 'unit': 'km'}, headers=auth)
-    gid = r.get_json()['id']
+    r = client.post('/api/goals', json={'title': 'Log one activity',
+                                        'target_value': 1,
+                                        'metric': 'activities'}, headers=auth)
+    assert r.status_code == 201
     assert _earned(client, auth, 'goal_setter')
     assert not _earned(client, auth, 'goal_first')
-    client.patch(f'/api/goals/{gid}', json={'status': 'completed'}, headers=auth)
+    add_activity(client, auth)
     assert _earned(client, auth, 'goal_first')
 
 
@@ -805,9 +843,12 @@ def test_grove_empty(client, auth):
 def test_grove_grows_with_data(client, auth):
     add_activity(client, auth, date=TODAY)
     add_activity(client, auth, date=TODAY - timedelta(days=1))
-    r = client.post('/api/goals', json={'title': 'Cycle more', 'target_value': 50,
-                                        'metric': 'transport', 'unit': 'km'}, headers=auth)
-    client.patch(f"/api/goals/{r.get_json()['id']}", json={'status': 'completed'}, headers=auth)
+    r = client.post('/api/goals', json={'title': 'Log two activities',
+                                        'target_value': 2,
+                                        'metric': 'activities',
+                                        'start_date': (TODAY - timedelta(days=1)).isoformat()},
+                     headers=auth)
+    assert r.get_json()['status'] == 'completed'
     g = client.get('/api/stats/grove', headers=auth).get_json()
     assert g['activities'] == 2
     assert g['logged_days'] == 2

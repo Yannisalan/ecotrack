@@ -79,7 +79,7 @@ These Terms are governed by the laws of India. Disputes shall be subject to the 
 
 ## 16. Contact
 
-Yanni Alan
+Yannis Alan
 Email: odjoyannis2@gmail.com
 
 ---

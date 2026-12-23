@@ -1,22 +1,31 @@
-import 'package:flutter/foundation.dart';
+import 'dart:async';
+
 import '../services/api_service.dart';
 import '../services/error_messages.dart';
 import '../services/notifications_api.dart';
+import '../services/optimistic_list.dart';
+import 'safe_notifier.dart';
 
-class NotificationsProvider extends ChangeNotifier {
+class NotificationsProvider extends SafeNotifier {
   final ApiService api;
   NotificationsProvider(this.api);
 
+  late final _list = OptimisticList(notifyListeners);
+
   bool loading = false;
   String? error;
-  List<Map<String, dynamic>> items = [];
-  int unread = 0;
 
-  Map<String, dynamic>? preferences;
+  // The preferences are one record, held as a single-item list with this id.
+  static const _preferencesId = 0;
+  late final _preferences = OptimisticList(notifyListeners);
   bool preferencesLoading = false;
   String? preferencesError;
 
   int _requestId = 0;
+
+  List<Map<String, dynamic>> get items => _list.items;
+  int get unread => items.where((n) => n['read'] != true).length;
+  Map<String, dynamic>? get preferences => _preferences.items.firstOrNull;
 
   Future<void> load() async {
     final id = ++_requestId;
@@ -24,12 +33,16 @@ class NotificationsProvider extends ChangeNotifier {
     error = null;
     notifyListeners();
     try {
-      final data = await api.getNotifications();
-      if (id != _requestId) return;
-      items = (data['notifications'] as List? ?? const [])
-          .map((e) => Map<String, dynamic>.from(e as Map))
-          .toList();
-      unread = (data['unread'] as num?)?.toInt() ?? _countUnread();
+      while (true) {
+        final revision = _list.revision;
+        final data = await api.getNotifications();
+        if (id != _requestId) return;
+        final loaded = (data['notifications'] as List? ?? const [])
+            .map((e) => Map<String, dynamic>.from(e as Map))
+            .toList();
+        // Ask again if a change was confirmed while this was in flight.
+        if (_list.replace(loaded, ifRevision: revision)) break;
+      }
     } on ApiException catch (e) {
       if (id != _requestId) return;
       error = friendlyError(e);
@@ -38,58 +51,73 @@ class NotificationsProvider extends ChangeNotifier {
     notifyListeners();
   }
 
-  int _countUnread() => items.where((n) => n['read'] != true).length;
+  /// The mutations below show their effect immediately. Each returns null on
+  /// success, or an error message after the change has been undone.
+  Future<String?> markRead(int id) async {
+    if (!items.any((n) => n['id'] == id && n['read'] != true)) return null;
+    List<Map<String, dynamic>> read(List<Map<String, dynamic>> all) =>
+        patchId(all, id, const {'read': true});
+    return _run(
+      () => _list.mutate(
+        key: id,
+        preview: read,
+        request: () => api.markNotificationRead(id),
+        confirm: (all, _) => read(all),
+      ),
+    );
+  }
 
-  Future<void> markRead(int id) async {
-    final index = items.indexWhere((n) => n['id'] == id);
-    if (index < 0 || items[index]['read'] == true) return;
-    items[index] = {...items[index], 'read': true};
-    unread = unread > 0 ? unread - 1 : 0;
-    notifyListeners();
+  Future<String?> markAllRead() async {
+    if (unread == 0) return null;
+    List<Map<String, dynamic>> read(List<Map<String, dynamic>> all) => [
+      for (final n in all) {...n, 'read': true},
+    ];
+    return _run(
+      () => _list.mutate(
+        preview: read,
+        request: api.markAllNotificationsRead,
+        confirm: (all, _) => read(all),
+      ),
+    );
+  }
+
+  Future<String?> dismiss(int id) async {
+    if (!items.any((n) => n['id'] == id)) return null;
+    return _run(
+      () => _list.mutate(
+        key: id,
+        preview: (all) => withoutId(all, id),
+        request: () => deleteIfPresent(() => api.deleteNotification(id)),
+        confirm: (all, _) => withoutId(all, id),
+      ),
+    );
+  }
+
+  Future<String?> _run(Future<void> Function() mutation) async {
     try {
-      final data = await api.markNotificationRead(id);
-      unread = (data['unread'] as num?)?.toInt() ?? unread;
-      notifyListeners();
-    } on ApiException {
-      await load();
+      await mutation();
+      return null;
+    } on ApiException catch (e) {
+      // After a timeout the server may have applied the change anyway.
+      if (e.isNetworkError) unawaited(load());
+      return friendlyError(e);
     }
   }
 
-  Future<void> markAllRead() async {
-    if (unread == 0) return;
-    items = items.map((n) => {...n, 'read': true}).toList();
-    unread = 0;
-    notifyListeners();
-    try {
-      await api.markAllNotificationsRead();
-    } on ApiException {
-      await load();
-    }
-  }
-
-  Future<void> dismiss(int id) async {
-    final existing = items.where((n) => n['id'] == id).toList();
-    if (existing.isEmpty) return;
-    items = items.where((n) => n['id'] != id).toList();
-    if (existing.first['read'] != true && unread > 0) unread -= 1;
-    notifyListeners();
-    try {
-      final data = await api.deleteNotification(id);
-      unread = (data['unread'] as num?)?.toInt() ?? unread;
-      notifyListeners();
-    } on ApiException {
-      await load();
-    }
-  }
+  Map<String, dynamic> _preferencesFrom(Map<String, dynamic> data) => {
+    ...Map<String, dynamic>.from(data['preferences'] as Map? ?? const {}),
+    'id': _preferencesId,
+  };
 
   Future<void> loadPreferences() async {
     preferencesLoading = true;
     preferencesError = null;
     notifyListeners();
     try {
+      final revision = _preferences.revision;
       final data = await api.getNotificationPreferences();
-      preferences =
-          Map<String, dynamic>.from(data['preferences'] as Map? ?? const {});
+      // If a switch was saved meanwhile, what is shown is already newer.
+      _preferences.replace([_preferencesFrom(data)], ifRevision: revision);
     } on ApiException catch (e) {
       preferencesError = friendlyError(e);
     }
@@ -97,21 +125,25 @@ class NotificationsProvider extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Saves one switch. Requests go out one at a time, and only the changed
+  /// value is taken from the response, so flipping several switches quickly
+  /// cannot revert any of them.
   Future<bool> updatePreference(String key, Object value) async {
-    final before = preferences == null
-        ? null
-        : Map<String, dynamic>.from(preferences!);
-    preferences = {...?preferences, key: value};
     preferencesError = null;
-    notifyListeners();
     try {
-      final data = await api.updateNotificationPreferences({key: value});
-      preferences =
-          Map<String, dynamic>.from(data['preferences'] as Map? ?? const {});
-      notifyListeners();
+      await _preferences.mutate(
+        key: _preferencesId,
+        preview: (all) => patchId(all, _preferencesId, {key: value}),
+        request: () => api.updateNotificationPreferences({key: value}),
+        confirm: (all, data) {
+          final saved = _preferencesFrom(data);
+          return all.isEmpty
+              ? [saved]
+              : patchId(all, _preferencesId, {key: saved[key] ?? value});
+        },
+      );
       return true;
     } on ApiException catch (e) {
-      preferences = before;
       preferencesError = friendlyError(e);
       notifyListeners();
       return false;

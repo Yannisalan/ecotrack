@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../providers/auth_provider.dart';
@@ -8,7 +10,7 @@ import '../providers/history_provider.dart';
 import '../providers/notifications_provider.dart';
 import '../providers/offline_provider.dart';
 import '../providers/settings_provider.dart';
-import '../services/api_service.dart';
+import '../services/derived_data.dart';
 import '../theme/app_theme.dart';
 import '../widgets/eco_biome.dart';
 import '../widgets/eco_meta.dart';
@@ -31,21 +33,8 @@ class HomeScreen extends StatefulWidget {
 }
 
 class _HomeScreenState extends State<HomeScreen> {
-  late final HistoryProvider _history;
+  late final HistoryProvider _history = context.read<HistoryProvider>();
   bool _showBiome = true;
-
-  @override
-  void initState() {
-    super.initState();
-    _history = HistoryProvider(context.read<ApiService>());
-    WidgetsBinding.instance.addPostFrameCallback((_) => _history.load());
-  }
-
-  @override
-  void dispose() {
-    _history.dispose();
-    super.dispose();
-  }
 
   List<PillarSlice> _pillars(BuildContext context, Map<String, dynamic>? summary) {
     final byCategory =
@@ -64,21 +53,51 @@ class _HomeScreenState extends State<HomeScreen> {
     }).toList();
   }
 
-  Future<void> _log({String? category}) async {
-    await widget.onLogAction(category: category);
-    await _history.load();
+  Future<void> _log({String? category}) => widget.onLogAction(category: category);
+
+  Future<void> _refreshAll() => Future.wait([
+    context.read<DerivedDataRefresher>().refresh(),
+    _history.load(),
+  ]);
+
+  Future<void> _openActivity(Map<String, dynamic> activity) async {
+    final action = await showActivityDetailSheet(context, activity: activity);
+    if (action == null || !mounted) return;
+    final id = (activity['id'] as num).toInt();
+    switch (action) {
+      case EditActivity(:final draft):
+        await _saveEdit(id, draft);
+      case DeleteActivity():
+        final derived = context.read<DerivedDataRefresher>();
+        final error = await _history.delete(id);
+        if (error == null) unawaited(derived.refresh());
+        if (error != null && mounted) ecoSnack(context, error, error: true);
+    }
   }
 
-  Future<void> _refreshAll() async {
-    final dashboard = context.read<DashboardProvider>();
-    final achievements = context.read<AchievementsProvider>();
-    final challenges = context.read<ChallengesProvider>();
-    final notifications = context.read<NotificationsProvider>();
-    await dashboard.load();
-    await achievements.load();
-    await challenges.load();
-    await notifications.load();
-    await _history.load();
+  Future<void> _saveEdit(int id, ActivityDraft draft) async {
+    if (!mounted) return; // "Retry" can outlive the screen
+    final derived = context.read<DerivedDataRefresher>();
+    final (:activity, :error) = await _history.edit(id, draft);
+    if (error == null) unawaited(derived.refresh());
+    if (!mounted) return;
+    if (error != null) {
+      ecoSnack(
+        context,
+        error,
+        error: true,
+        onRetry: () => _saveEdit(id, draft),
+      );
+      return;
+    }
+    final co2 = activity?['co2_kg'] as num?;
+    ecoSnack(
+      context,
+      co2 == null
+          ? 'Updated successfully.'
+          : 'Updated successfully. '
+                'That is about ${co2.toStringAsFixed(2)} kg CO₂.',
+    );
   }
 
   @override
@@ -86,8 +105,8 @@ class _HomeScreenState extends State<HomeScreen> {
     final eco = context.eco;
     final dashboard = context.watch<DashboardProvider>();
     final theme = Theme.of(context);
-    final name = context.watch<AuthProvider>().userName;
-    final settings = context.watch<SettingsProvider>();
+    final name = context.select<AuthProvider, String>((a) => a.userName);
+    final units = context.select<SettingsProvider, UnitSystem>((s) => s.units);
     final summary = dashboard.summary;
     final score = dashboard.score;
     final daily = (summary?['daily'] as List?) ?? const [];
@@ -324,7 +343,7 @@ class _HomeScreenState extends State<HomeScreen> {
                 ),
               ),
               Text(
-                settings.units == UnitSystem.metric ? '' : 'imperial',
+                units == UnitSystem.metric ? '' : 'imperial',
                 style: theme.textTheme.labelSmall?.copyWith(
                   color: eco.textSecondary,
                 ),
@@ -371,15 +390,12 @@ class _HomeScreenState extends State<HomeScreen> {
               return Column(
                 children: _history.items.take(7).map((activity) {
                   final meta = ecoCategory(activity['category'] as String?);
+                  final pending = activity['pending'] == true;
                   return Padding(
                     padding: const EdgeInsets.only(bottom: 8),
                     child: EcoCard(
                       padding: const EdgeInsets.all(12),
-                      onTap: () => showActivityDetailSheet(
-                        context,
-                        activity: activity,
-                        onChanged: _refreshAll,
-                      ),
+                      onTap: pending ? null : () => _openActivity(activity),
                       child: Row(
                         children: [
                           TintedIcon(
@@ -408,7 +424,9 @@ class _HomeScreenState extends State<HomeScreen> {
                             ),
                           ),
                           Text(
-                            '+${ecoFormatKg(activity['co2_kg'] as num?)} kg',
+                            pending
+                                ? 'Saving…'
+                                : '+${ecoFormatKg(activity['co2_kg'] as num?)} kg',
                             style: theme.textTheme.labelMedium?.copyWith(
                               fontWeight: FontWeight.w700,
                               color: eco.primary,
@@ -848,7 +866,10 @@ class _NotificationsBanner extends StatelessWidget {
               padding: const EdgeInsets.all(14),
               onTap: n['read'] == true
                   ? null
-                  : () => provider.markRead(n['id'] as int),
+                  : () => showIfFailed(
+                      context,
+                      provider.markRead(n['id'] as int),
+                    ),
               child: Row(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
@@ -881,7 +902,10 @@ class _NotificationsBanner extends StatelessWidget {
                   IconButton(
                     visualDensity: VisualDensity.compact,
                     icon: const Icon(Icons.close, size: 18),
-                    onPressed: () => provider.dismiss(n['id'] as int),
+                    onPressed: () => showIfFailed(
+                      context,
+                      provider.dismiss(n['id'] as int),
+                    ),
                   ),
                 ],
               ),
@@ -952,7 +976,10 @@ class _OfflineBanner extends StatelessWidget {
                       final synced = await offline.sync();
                       final word = synced == 1 ? 'entry' : 'entries';
                       if (!context.mounted) return;
-                      await context.read<DashboardProvider>().load();
+                      await Future.wait([
+                        context.read<DerivedDataRefresher>().refresh(),
+                        context.read<HistoryProvider>().load(),
+                      ]);
                       if (context.mounted) {
                         ecoSnack(context, 'Synced $synced offline $word.');
                       }

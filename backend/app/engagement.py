@@ -6,8 +6,9 @@ Design notes
   are explicit and unit-testable. The ``achievements`` table only mirrors the
   definitions for referential integrity of ``user_achievements``; it is seeded
   idempotently by ``ensure_definitions``.
-* **Timezone policy:** streaks and calendar days use the *server-local calendar
-  date*. ``Activity.date`` is already a server-local ``Date`` (see
+* **Timezone policy:** streaks and calendar days use the *user's local calendar
+  date* (``User.timezone``; server-local for legacy accounts with no saved
+  zone). ``Activity.date`` is already a local ``Date`` (see
   ``activities._parse_date``), so streak math stays consistent with the data
   users can actually log. Multiple activities on one day count as one day.
 * **Idempotency:** unlocks are guarded by the ``uq_user_achievement`` unique
@@ -16,11 +17,12 @@ Design notes
 * **Persistence:** once earned, an achievement stays earned even if data later
   changes (only streaks are recalculated).
 """
+from collections import namedtuple
 from datetime import date, timedelta
 
 from sqlalchemy import func
-from sqlalchemy.exc import IntegrityError
 
+from .cache import reference_cache
 from .extensions import db
 from .models import (
     Achievement,
@@ -31,6 +33,8 @@ from .models import (
     UserPoints,
     UserStreak,
 )
+from .snapshot import load_snapshot
+from .timeutil import today_for_user
 
 # metric -> source of the progress number
 ACHIEVEMENTS = [
@@ -106,17 +110,22 @@ ACHIEVEMENTS = [
 
 _SPEC_BY_CODE = {spec["code"]: spec for spec in ACHIEVEMENTS}
 
+DEFINITIONS_CACHE_KEY = "achievement_definitions"
+# Plain values, not ORM rows: cached entries outlive the session.
+Definition = namedtuple("Definition", "id code name description icon")
 
-def streak_from_days(days):
+
+def streak_from_days(days, today=None):
     """Given a set of ``date`` objects, return ``(current, longest)``.
 
-    ``current`` counts back from today (or yesterday if today has no entry).
+    ``current`` counts back from ``today`` (the user's local date), or from
+    yesterday if today has no entry.
     """
     if not days:
         return 0, 0
 
     current = 0
-    d = date.today()
+    d = today or date.today()
     if d not in days:
         d -= timedelta(days=1)
     while d in days:
@@ -143,50 +152,60 @@ def _logged_days(uid):
     return {row[0] for row in rows}
 
 
-def recompute_streak(uid):
-    """Recompute and persist ``UserStreak`` for a user; returns (current, longest)."""
-    days = _logged_days(uid)
-    current, longest = streak_from_days(days)
-    row = UserStreak.query.filter_by(user_id=uid).first()
+def get_or_create(model, uid):
+    """The user's single row of ``model``. Call under ``lock_progress``."""
+    row = model.query.filter_by(user_id=uid).first()
     if row is None:
-        row = UserStreak(user_id=uid)
+        row = model(user_id=uid)
         db.session.add(row)
+    return row
+
+
+def recompute_streak(uid, snapshot, today):
+    """Update ``UserStreak`` from the snapshot. The caller commits."""
+    current, longest = streak_from_days(snapshot.days, today=today)
+    row = get_or_create(UserStreak, uid)
     row.current_streak = current
     row.longest_streak = longest
-    row.last_qualifying_date = max(days) if days else None
-    db.session.commit()
+    row.last_qualifying_date = max(snapshot.days) if snapshot.days else None
     return current, longest
 
 
-def metrics(uid):
-    """Live progress counters used to evaluate and display achievements."""
-    logged_days = db.session.query(
-        func.count(func.distinct(Activity.date))
-    ).filter(Activity.user_id == uid).scalar() or 0
-    activities = Activity.query.filter_by(user_id=uid).count()
-    categories = db.session.query(
-        func.count(func.distinct(Activity.category))
-    ).filter(Activity.user_id == uid).scalar() or 0
-    goals_created = Goal.query.filter_by(user_id=uid).count()
-    goals_completed = Goal.query.filter_by(user_id=uid, status="completed").count()
-    water_logs = Activity.query.filter_by(user_id=uid, category="water").count()
-    transport_logs = Activity.query.filter_by(user_id=uid, category="transport").count()
-    challenges_completed = ChallengePeriod.query.filter_by(
-        user_id=uid, completed=True
-    ).count()
-    points = UserPoints.query.filter_by(user_id=uid).first()
+def _count(column, *criteria):
+    return db.session.query(func.count(column)).filter(*criteria).scalar_subquery()
 
-    current, longest = streak_from_days(_logged_days(uid))
+
+def metrics(uid, snapshot=None, today=None):
+    """Live progress counters used to evaluate and display achievements."""
+    snapshot = snapshot or load_snapshot(uid)
+    goals_created, goals_completed, challenges_completed, points = (
+        db.session.query(
+            _count(Goal.id, Goal.user_id == uid),
+            _count(Goal.id, Goal.user_id == uid, Goal.status == "completed"),
+            _count(
+                ChallengePeriod.id,
+                ChallengePeriod.user_id == uid,
+                ChallengePeriod.completed.is_(True),
+            ),
+            db.session.query(UserPoints.total_points)
+            .filter(UserPoints.user_id == uid)
+            .scalar_subquery(),
+        ).one()
+    )
+
+    current, longest = streak_from_days(
+        snapshot.days, today=today or today_for_user(uid)
+    )
     return {
-        "activities": activities,
-        "logged_days": logged_days,
-        "categories": categories,
+        "activities": snapshot.entries(),
+        "logged_days": len(snapshot.days),
+        "categories": len(snapshot.categories()),
         "goals_created": goals_created,
         "goals_completed": goals_completed,
-        "water_logs": water_logs,
-        "transport_logs": transport_logs,
+        "water_logs": snapshot.entries(category="water"),
+        "transport_logs": snapshot.entries(category="transport"),
         "challenges_completed": challenges_completed,
-        "points_total": points.total_points if points else 0,
+        "points_total": points or 0,
         "streak": current,
         "longest_streak": longest,
     }
@@ -215,52 +234,61 @@ def ensure_definitions():
                 changed = True
     if changed:
         db.session.commit()
+        reference_cache().invalidate(DEFINITIONS_CACHE_KEY)
 
 
-def evaluate(uid):
+def definitions():
+    """Active achievement definitions keyed by code (cached, shared by all)."""
+    return reference_cache().get_or_load(DEFINITIONS_CACHE_KEY, _load_definitions)
+
+
+def _load_definitions():
+    ensure_definitions()
+    return {
+        a.code: Definition(a.id, a.code, a.name, a.description, a.icon)
+        for a in Achievement.query.filter_by(active=True)
+    }
+
+
+def _earned_ids(uid):
+    rows = db.session.query(UserAchievement.achievement_id).filter_by(user_id=uid)
+    return {row[0] for row in rows}
+
+
+def evaluate(uid, snapshot, today):
     """Award any newly satisfied achievements. Returns the list of new codes.
 
     Safe to call after any activity/goal mutation; also refreshes the streak.
+    Call it under ``challenge_engine.lock_progress``. Commits the session,
+    including changes the caller has pending.
     """
-    ensure_definitions()
-    recompute_streak(uid)
+    specs = definitions()
+    recompute_streak(uid, snapshot, today)
 
-    m = metrics(uid)
-    specs = {a.code: a for a in Achievement.query.filter_by(active=True).all()}
-    earned = {
-        ua.achievement_id
-        for ua in UserAchievement.query.filter_by(user_id=uid).all()
-    }
+    m = metrics(uid, snapshot, today)
+    earned = _earned_ids(uid)
+    newly = [
+        spec["code"]
+        for spec in ACHIEVEMENTS
+        if spec["code"] in specs
+        and specs[spec["code"]].id not in earned
+        and m.get(spec["metric"], 0) >= spec["target"]
+    ]
 
-    newly = []
-    for spec in ACHIEVEMENTS:
-        row = specs.get(spec["code"])
-        if row is None or row.id in earned:
-            continue
-        if m.get(spec["metric"], 0) >= spec["target"]:
-            db.session.add(UserAchievement(user_id=uid, achievement_id=row.id))
-            newly.append(spec["code"])
-
-    if newly:
-        try:
-            db.session.commit()
-        except IntegrityError:
-            # A concurrent request already awarded one of these; keep the rest.
-            db.session.rollback()
-            newly = []
+    db.session.add_all(
+        UserAchievement(user_id=uid, achievement_id=specs[code].id)
+        for code in newly
+    )
+    db.session.commit()
     return newly
 
 
 def payload(uid):
     """Full achievements view for the authenticated user (no side effects other
     than ensuring the definition rows exist)."""
-    ensure_definitions()
+    specs = definitions()
     m = metrics(uid)
-    specs = {a.code: a for a in Achievement.query.filter_by(active=True).all()}
-    earned = {
-        ua.achievement_id
-        for ua in UserAchievement.query.filter_by(user_id=uid).all()
-    }
+    earned = _earned_ids(uid)
 
     out = []
     for spec in ACHIEVEMENTS:
