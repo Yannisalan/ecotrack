@@ -1,5 +1,3 @@
-import 'dart:async';
-
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../providers/auth_provider.dart';
@@ -55,10 +53,7 @@ class _HomeScreenState extends State<HomeScreen> {
 
   Future<void> _log({String? category}) => widget.onLogAction(category: category);
 
-  Future<void> _refreshAll() => Future.wait([
-    context.read<DerivedDataRefresher>().refresh(),
-    _history.load(),
-  ]);
+  Future<void> _refreshAll() => context.read<DerivedDataRefresher>().refresh();
 
   Future<void> _openActivity(Map<String, dynamic> activity) async {
     final action = await showActivityDetailSheet(context, activity: activity);
@@ -68,18 +63,14 @@ class _HomeScreenState extends State<HomeScreen> {
       case EditActivity(:final draft):
         await _saveEdit(id, draft);
       case DeleteActivity():
-        final derived = context.read<DerivedDataRefresher>();
         final error = await _history.delete(id);
-        if (error == null) unawaited(derived.refresh());
         if (error != null && mounted) ecoSnack(context, error, error: true);
     }
   }
 
   Future<void> _saveEdit(int id, ActivityDraft draft) async {
     if (!mounted) return; // "Retry" can outlive the screen
-    final derived = context.read<DerivedDataRefresher>();
     final (:activity, :error) = await _history.edit(id, draft);
-    if (error == null) unawaited(derived.refresh());
     if (!mounted) return;
     if (error != null) {
       ecoSnack(
@@ -976,10 +967,7 @@ class _OfflineBanner extends StatelessWidget {
                       final synced = await offline.sync();
                       final word = synced == 1 ? 'entry' : 'entries';
                       if (!context.mounted) return;
-                      await Future.wait([
-                        context.read<DerivedDataRefresher>().refresh(),
-                        context.read<HistoryProvider>().load(),
-                      ]);
+                      await context.read<DerivedDataRefresher>().refresh();
                       if (context.mounted) {
                         ecoSnack(context, 'Synced $synced offline $word.');
                       }

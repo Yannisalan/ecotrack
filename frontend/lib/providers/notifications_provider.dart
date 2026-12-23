@@ -98,8 +98,8 @@ class NotificationsProvider extends SafeNotifier {
       await mutation();
       return null;
     } on ApiException catch (e) {
-      // After a timeout the server may have applied the change anyway.
-      if (e.isNetworkError) unawaited(load());
+      // The server may have applied the change anyway.
+      if (e.outcomeUnknown) unawaited(load());
       return friendlyError(e);
     }
   }

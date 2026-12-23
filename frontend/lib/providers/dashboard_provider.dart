@@ -1,6 +1,7 @@
 import '../services/api_service.dart';
 import '../services/error_messages.dart';
 import '../services/stats_api.dart';
+import 'history_provider.dart' show ActivityChange;
 import 'safe_notifier.dart';
 
 class DashboardProvider extends SafeNotifier {
@@ -18,6 +19,9 @@ class DashboardProvider extends SafeNotifier {
 
   int _requestId = 0;
 
+  /// Counts the changes applied here, to recognise older responses.
+  int _revision = 0;
+
   /// Last response per period, so switching back is instant while it reloads.
   final Map<String, Map<String, dynamic>> _byPeriod = {};
 
@@ -34,20 +38,81 @@ class DashboardProvider extends SafeNotifier {
   Future<void> _load() async {
     final id = ++_requestId;
     final requested = period;
+    final revision = _revision;
     loading = true;
     error = null;
     notifyListeners();
     try {
       final data = await _fetch(requested);
       if (id != _requestId) return; // a newer request replaced this one
-      _byPeriod[requested] = data;
-      _show(data);
+      // Read before the latest change; the refresh that follows every change
+      // brings the current numbers.
+      if (revision == _revision) {
+        _byPeriod[requested] = data;
+        _show(data);
+      }
     } on ApiException catch (e) {
       if (id != _requestId) return;
       error = friendlyError(e);
     }
     loading = false;
     notifyListeners();
+  }
+
+  /// Moves the totals by one saved change at once, without waiting for the
+  /// server to add everything up again. A refresh must follow: it brings what
+  /// is not worked out here, such as the score.
+  void applyChange(ActivityChange change) {
+    _revision++;
+    _byPeriod.clear();
+    final current = summary;
+    if (current == null) return;
+    summary = _shift(_shift(current, change.before, -1), change.after, 1);
+    notifyListeners();
+  }
+
+  /// [summary] with [activity] added (sign 1) or taken out (sign -1).
+  static Map<String, dynamic> _shift(
+    Map<String, dynamic> summary,
+    Map<String, dynamic>? activity,
+    int sign,
+  ) {
+    final daily = (summary['daily'] as List? ?? const [])
+        .cast<Map<String, dynamic>>();
+    final kg = (activity?['co2_kg'] as num?)?.toDouble();
+    if (kg == null || !daily.any((day) => day['date'] == activity!['date'])) {
+      return summary; // outside the period shown
+    }
+    double moved(Object? value, num by) {
+      final result = ((value as num?) ?? 0) + sign * by;
+      return result <= 0 ? 0 : double.parse(result.toStringAsFixed(3));
+    }
+
+    final categories = summary['by_category'] as Map<String, dynamic>? ?? {};
+    final name = activity!['category'] as String;
+    final category = categories[name] as Map<String, dynamic>? ?? {};
+    return {
+      ...summary,
+      'total_co2_kg': moved(summary['total_co2_kg'], kg),
+      'by_category': {
+        ...categories,
+        name: {
+          ...category,
+          'co2_kg': moved(category['co2_kg'], kg),
+          'quantity': moved(
+            category['quantity'],
+            activity['quantity'] as num? ?? 0,
+          ),
+          'entries': moved(category['entries'], 1).toInt(),
+        },
+      },
+      'daily': [
+        for (final day in daily)
+          day['date'] == activity['date']
+              ? {...day, 'co2_kg': moved(day['co2_kg'], kg)}
+              : day,
+      ],
+    };
   }
 
   Future<Map<String, dynamic>> _fetch(String period) async {

@@ -26,6 +26,9 @@ class ApiException implements ApiError {
   ]);
 
   bool get isUnauthorized => statusCode == 401;
+  /// The server may have carried out the request although it reported no
+  /// success: the reply was lost, or a gateway gave up waiting for it.
+  bool get outcomeUnknown => isNetworkError || (statusCode ?? 0) >= 500;
   bool get isConsentRequired => code == 'consent_required';
 
   @override
@@ -157,7 +160,7 @@ class ApiService {
     http.Response res;
     try {
       final streamed = await _client.send(req).timeout(_timeout);
-      res = await http.Response.fromStream(streamed);
+      res = await http.Response.fromStream(streamed).timeout(_timeout);
     } on TimeoutException catch (e, st) {
       logTechnicalError('$method $path timeout', e, st);
       throw ApiException(_timeoutMessage, null, true);
@@ -355,7 +358,7 @@ class ApiService {
     http.Response res;
     try {
       final streamed = await _client.send(req).timeout(_timeout);
-      res = await http.Response.fromStream(streamed);
+      res = await http.Response.fromStream(streamed).timeout(_timeout);
     } on TimeoutException {
       return RefreshResult.networkError;
     } catch (_) {

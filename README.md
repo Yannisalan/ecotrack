@@ -68,7 +68,7 @@ python -m pytest -q                # 234 passed (in-memory SQLite)
 
 cd ..\frontend
 flutter analyze                    # No issues found!
-flutter test                       # 76 passed
+flutter test                       # 93 passed
 ```
 
 ## Environment variables

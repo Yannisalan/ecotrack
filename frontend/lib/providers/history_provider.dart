@@ -7,6 +7,13 @@ import '../services/offline.dart';
 import '../services/optimistic_list.dart';
 import 'safe_notifier.dart';
 
+/// A confirmed change to one activity: [before] is null for a new one, [after]
+/// for a deleted one.
+typedef ActivityChange = ({
+  Map<String, dynamic>? before,
+  Map<String, dynamic>? after,
+});
+
 /// What the user entered for one activity.
 typedef ActivityDraft = ({
   String category,
@@ -19,6 +26,15 @@ typedef ActivityDraft = ({
 class HistoryProvider extends SafeNotifier {
   final ApiService api;
   HistoryProvider(this.api);
+
+  /// Called whenever activities changed on the server, whoever asked for it,
+  /// so that data computed from them can follow. The argument is null when it
+  /// is not known what changed.
+  void Function(ActivityChange? change)? onChanged;
+
+  /// Reloads this list after a request whose outcome is unknown. Replaceable
+  /// so that a failed reload can be retried.
+  late Future<void> Function() reload = load;
 
   static const pageSize = 20;
 
@@ -33,6 +49,10 @@ class HistoryProvider extends SafeNotifier {
   /// Rows received from the server; the offset of the next page.
   int _loaded = 0;
   int _requestId = 0;
+
+  /// A request may have changed something without our knowing. Settled by the
+  /// next successful load.
+  bool _outcomeUnknown = false;
 
   List<Map<String, dynamic>> get items => _list.items;
   bool get hasMore => _loaded < total;
@@ -58,6 +78,10 @@ class HistoryProvider extends SafeNotifier {
         _loaded = loaded.length;
         total = (data['total'] as num).toInt();
         break;
+      }
+      if (_outcomeUnknown) {
+        _outcomeUnknown = false;
+        _changed(null);
       }
     } on ApiException catch (e) {
       if (id != _requestId) return;
@@ -99,9 +123,15 @@ class HistoryProvider extends SafeNotifier {
 
   /// Shows the entry immediately and saves it in the background. [queued] is
   /// true when the device is offline and it was stored for a later sync. On an
-  /// error the entry has been taken back out of the list.
-  Future<({bool queued, String? error})> create(ActivityDraft draft) async {
+  /// error the entry has been taken back out of the list; [uncertain] then says
+  /// that it may have been saved after all. Pass [resend] to try such an entry
+  /// again, so that the server does not count it twice.
+  Future<({bool queued, String? error, bool uncertain})> create(
+    ActivityDraft draft, {
+    bool resend = false,
+  }) async {
     final preview = {'id': _list.temporaryId(), ..._preview(draft)};
+    ActivityChange? change;
     try {
       final saved = await _list.mutate(
         preview: (items) => _place(items, preview),
@@ -111,16 +141,24 @@ class HistoryProvider extends SafeNotifier {
           type: draft.type,
           quantity: draft.quantity,
           date: draft.date,
+          resend: resend,
         ),
         confirm: (items, activity) {
           if (activity == null) return items;
-          _resize(1);
+          final known = _find(items, activity['id'] as int);
+          if (known == null) _resize(1);
+          change = (before: known, after: activity);
           return _place(items, activity);
         },
       );
-      return (queued: saved == null, error: null);
+      if (saved == null) {
+        _checkServer(); // the connection may have dropped after it was saved
+      } else {
+        _changed(change);
+      }
+      return (queued: saved == null, error: null, uncertain: false);
     } on ApiException catch (e) {
-      return (queued: false, error: friendlyError(e));
+      return (queued: false, error: _failed(e), uncertain: e.outcomeUnknown);
     }
   }
 
@@ -130,6 +168,7 @@ class HistoryProvider extends SafeNotifier {
     int id,
     ActivityDraft draft,
   ) async {
+    Map<String, dynamic>? before;
     try {
       final saved = await _list.mutate(
         key: id,
@@ -141,8 +180,12 @@ class HistoryProvider extends SafeNotifier {
           quantity: draft.quantity,
           date: draft.date,
         ),
-        confirm: (items, activity) => _replace(items, id, activity),
+        confirm: (items, activity) {
+          before = _find(items, id);
+          return _replace(items, id, activity);
+        },
       );
+      _changed(before == null ? null : (before: before, after: saved));
       return (activity: saved, error: null);
     } on ApiException catch (e) {
       return (activity: null, error: _failed(e));
@@ -152,16 +195,19 @@ class HistoryProvider extends SafeNotifier {
   /// Hides the entry immediately. Returns null on success, or an error message
   /// after the entry is back in the list.
   Future<String?> delete(int id) async {
+    Map<String, dynamic>? before;
     try {
       await _list.mutate(
         key: id,
         preview: (items) => withoutId(items, id),
         request: () => deleteIfPresent(() => api.deleteActivity(id)),
         confirm: (items, _) {
+          before = _find(items, id);
           _resize(-1);
           return withoutId(items, id);
         },
       );
+      _changed(before == null ? null : (before: before, after: null));
       return null;
     } on ApiException catch (e) {
       return _failed(e);
@@ -169,11 +215,24 @@ class HistoryProvider extends SafeNotifier {
   }
 
   String _failed(ApiException e) {
-    // After a timeout the server may have applied the change anyway, so check
-    // instead of trusting the rolled-back list.
-    if (e.isNetworkError) unawaited(load());
+    // The server may have applied the change anyway, so check instead of
+    // trusting the rolled-back list.
+    if (e.outcomeUnknown) _checkServer();
     return friendlyError(e);
   }
+
+  void _checkServer() {
+    if (isDisposed) return;
+    _outcomeUnknown = true;
+    unawaited(reload());
+  }
+
+  void _changed(ActivityChange? change) {
+    if (!isDisposed) onChanged?.call(change);
+  }
+
+  static Map<String, dynamic>? _find(List<Map<String, dynamic>> items, int id) =>
+      items.where((item) => item['id'] == id).firstOrNull;
 
   void _resize(int by) {
     total = total + by < 0 ? 0 : total + by;

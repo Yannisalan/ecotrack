@@ -102,6 +102,7 @@ Future<Map<String, dynamic>?> createActivityOrQueue(
   required String type,
   required double quantity,
   required String date,
+  bool resend = false,
 }) async {
   try {
     return await api.createActivity(
@@ -109,6 +110,7 @@ Future<Map<String, dynamic>?> createActivityOrQueue(
       type: type,
       quantity: quantity,
       date: date,
+      resend: resend,
     );
   } on ApiException catch (e) {
     if (OfflineQueue.isNetworkError(e)) {

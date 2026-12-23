@@ -10,6 +10,9 @@ class GoalsProvider extends SafeNotifier {
   final ApiService api;
   GoalsProvider(this.api);
 
+  /// Called after a change that may affect data outside this provider.
+  void Function()? onChanged;
+
   late final _list = OptimisticList(notifyListeners);
   bool loading = false;
   String? error;
@@ -105,14 +108,22 @@ class GoalsProvider extends SafeNotifier {
     ),
   );
 
+  void _changed() {
+    if (!isDisposed) onChanged?.call();
+  }
+
   Future<String?> _run(Future<void> Function() mutation) async {
     try {
       await mutation();
+      _changed();
       return null;
     } on ApiException catch (e) {
-      // After a timeout the server may have applied the change anyway, so
-      // check instead of trusting the rolled-back list.
-      if (e.isNetworkError) unawaited(load());
+      // The server may have applied the change anyway, so check instead of
+      // trusting the rolled-back list.
+      if (e.outcomeUnknown) {
+        unawaited(load());
+        _changed();
+      }
       return friendlyError(e);
     }
   }

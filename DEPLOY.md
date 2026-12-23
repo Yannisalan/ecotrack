@@ -20,7 +20,7 @@ PostgreSQL on Neon.
 ## Pre-deploy checklist
 
 - [ ] `python -m pytest -q` passes (234 expected).
-- [ ] `flutter analyze` is clean and `flutter test` passes (76 expected).
+- [ ] `flutter analyze` is clean and `flutter test` passes (93 expected).
 - [ ] `flask db check` reports only the known unused objects listed in
       [`docs/MIGRATIONS.md`](docs/MIGRATIONS.md#verifying-the-migration).
 - [ ] A verified backup/restore point exists before applying migrations.

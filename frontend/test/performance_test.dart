@@ -152,6 +152,9 @@ void main() {
       final second = goals.remove(2);
       expect(_ids(goals.goals), [3]);
       expect(await second, isNull);
+      // A 500 makes the app ask what the server really has.
+      server.routes['GET /api/goals'] = (_) =>
+          _json([_goal(1, 'a'), _goal(3, 'c')]);
       await server.release('DELETE /api/goals/1');
       expect(await first, isNotNull);
       expect(_ids(goals.goals), [1, 3]);
@@ -445,10 +448,10 @@ void main() {
     var runs = 0;
     var gate = Completer<void>();
     final refresher = DerivedDataRefresher([
-      () {
+      RefreshSource(() {
         runs++;
         return gate.future;
-      },
+      }, failed: () => false),
     ]);
     final all = [for (var i = 0; i < 5; i++) refresher.refresh()];
     expect(runs, 1);
@@ -664,7 +667,7 @@ void main() {
       server.held.remove('POST /api/activities')![0].complete();
       await settle(tester);
       expect(find.text('Saving…'), findsNothing);
-      expect(find.textContaining('was not saved'), findsOneWidget);
+      expect(find.textContaining('could not confirm'), findsOneWidget);
 
       server.routes['POST /api/activities'] = (_) =>
           _json({'activity': _activity(2)}, 201);
@@ -672,6 +675,9 @@ void main() {
       await tester.tap(find.text('Retry'));
       await settle(tester);
       expect(server.count('POST /api/activities'), 2);
+      // The first attempt may have been saved: the server must not count twice.
+      final sent = server.bodies['POST /api/activities']!.cast<Map>();
+      expect([for (final body in sent) body['resend']], [null, true]);
       expect(server.count('GET /api/goals'), goalLoads + 1);
     });
 

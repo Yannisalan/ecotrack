@@ -49,9 +49,16 @@ class _AppShellState extends State<AppShell> {
   /// they are needed; once built, a tab keeps its state.
   final Set<int> _opened = {0};
 
+  late final DerivedDataRefresher _derived = context
+      .read<DerivedDataRefresher>();
+  late final AppLifecycleListener _lifecycle;
+
   @override
   void initState() {
     super.initState();
+    _lifecycle = AppLifecycleListener(
+      onResume: () => unawaited(_derived.ensureFresh()),
+    );
     WidgetsBinding.instance.addPostFrameCallback((_) => _loadInitial());
   }
 
@@ -70,39 +77,48 @@ class _AppShellState extends State<AppShell> {
     ]);
     if (!mounted) return;
     await Future.wait([goals.load(), insights.load()]);
+    _derived.retryFailed();
   }
 
-  void _openTab(int index) => setState(() {
-    _index = index;
-    _opened.add(index);
-  });
+  @override
+  void dispose() {
+    _lifecycle.dispose();
+    super.dispose();
+  }
+
+  void _openTab(int index) {
+    setState(() {
+      _index = index;
+      _opened.add(index);
+    });
+    unawaited(_derived.ensureFresh());
+  }
 
   Future<void> _logActivity({String? category}) async {
     final draft = await showLogActivitySheet(context, category: category);
     if (draft != null && mounted) await _saveActivity(draft);
   }
 
-  Future<void> _saveActivity(ActivityDraft draft) async {
+  Future<void> _saveActivity(ActivityDraft draft, {bool resend = false}) async {
     if (!mounted) return; // "Retry" can outlive the screen
-    final derived = context.read<DerivedDataRefresher>();
     final offline = context.read<OfflineProvider>();
-    final (:queued, :error) = await context.read<HistoryProvider>().create(
-      draft,
-    );
+    final (:queued, :error, :uncertain) = await context
+        .read<HistoryProvider>()
+        .create(draft, resend: resend);
     if (error != null) {
       if (!mounted) return;
       ecoSnack(
         context,
-        'Your activity was not saved. $error',
+        uncertain
+            ? 'We could not confirm that your activity was saved. $error'
+            : 'Your activity was not saved. $error',
         error: true,
-        onRetry: () => _saveActivity(draft),
+        onRetry: () => _saveActivity(draft, resend: resend || uncertain),
       );
     } else if (queued) {
       await offline.refreshCount();
       if (!mounted) return;
       ecoSnack(context, 'Saved offline — will sync when you are back online.');
-    } else {
-      await derived.refresh();
     }
   }
 
@@ -202,17 +218,55 @@ class AppShellProviders extends StatelessWidget {
           create: (_) => OfflineProvider(api),
         ),
         Provider<DerivedDataRefresher>(
-          create: (context) => DerivedDataRefresher([
-            context.read<DashboardProvider>().load,
-            context.read<AchievementsProvider>().load,
-            context.read<ChallengesProvider>().load,
-            context.read<NotificationsProvider>().load,
-            context.read<GoalsProvider>().load,
-            context.read<InsightsProvider>().load,
-          ]),
+          lazy: false,
+          create: _connect,
+          dispose: (_, refresher) => refresher.dispose(),
         ),
       ],
       child: const AppShell(),
     );
+  }
+
+  /// The one place that says which data depends on which. Providers report
+  /// their changes, so no screen has to remember to refresh the others.
+  static DerivedDataRefresher _connect(BuildContext context) {
+    final dashboard = context.read<DashboardProvider>();
+    final history = context.read<HistoryProvider>();
+    final achievements = context.read<AchievementsProvider>();
+    final challenges = context.read<ChallengesProvider>();
+    final notifications = context.read<NotificationsProvider>();
+    final goals = context.read<GoalsProvider>();
+    final insights = context.read<InsightsProvider>();
+
+    final activityList = RefreshSource(
+      history.load,
+      failed: () => history.error != null,
+    );
+    final earned = RefreshSource(
+      achievements.load,
+      failed: () => achievements.error != null,
+    );
+    final inbox = RefreshSource(
+      notifications.load,
+      failed: () => notifications.error != null,
+    );
+    // Computed by the server from the activities.
+    final fromActivities = [
+      RefreshSource(dashboard.load, failed: () => dashboard.error != null),
+      earned,
+      RefreshSource(challenges.load, failed: () => challenges.error != null),
+      inbox,
+      RefreshSource(goals.load, failed: () => goals.error != null),
+      RefreshSource(insights.load, failed: () => insights.error != null),
+    ];
+    final refresher = DerivedDataRefresher([...fromActivities, activityList]);
+
+    history.reload = () => refresher.refresh([activityList]);
+    history.onChanged = (change) {
+      if (change != null) dashboard.applyChange(change);
+      unawaited(refresher.refresh(fromActivities));
+    };
+    goals.onChanged = () => unawaited(refresher.refresh([earned, inbox]));
+    return refresher;
   }
 }
