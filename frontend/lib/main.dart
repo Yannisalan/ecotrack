@@ -1,10 +1,11 @@
 import 'dart:ui' show PlatformDispatcher;
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import 'providers/auth_provider.dart';
 import 'providers/settings_provider.dart';
-import 'screens/app_shell.dart';
-import 'screens/login_screen.dart';
+import 'screens/forgot_password_screen.dart';
+import 'screens/main_gate.dart';
 import 'services/api_service.dart';
 import 'services/error_messages.dart';
 import 'theme/app_theme.dart';
@@ -44,14 +45,15 @@ class EcoTrackApp extends StatelessWidget {
           create: (_) => SettingsProvider()..load(),
         ),
       ],
-      child: Consumer<SettingsProvider>(
-        builder: (context, settings, _) => 
+      child: Selector<SettingsProvider, ThemeMode>(
+        selector: (_, settings) => settings.themeMode,
+        builder: (context, themeMode, _) =>
         MaterialApp(
           title: 'EcoTrack',
           debugShowCheckedModeBanner: false,
           theme: EcoTheme.light(),
           darkTheme: EcoTheme.dark(),
-          themeMode: settings.themeMode,
+          themeMode: themeMode,
           builder: (context, child) {
             final isDark = Theme.of(context).brightness == Brightness.dark;
             return AnnotatedRegion<SystemUiOverlayStyle>(
@@ -69,68 +71,23 @@ class EcoTrackApp extends StatelessWidget {
             child: child!,
             );
           },
-          home: const AuthGate(),
+          home: _homeForUri(),
         ),
       ),
     );
   }
 }
 
-/// Decides what to show: splash while checking the saved session, then home or
-/// login. A transient startup failure shows a retry instead of logging out.
-class AuthGate extends StatelessWidget {
-  const AuthGate({super.key});
-
-  @override
-  Widget build(BuildContext context) {
-    final auth = context.watch<AuthProvider>();
-    switch (auth.status) {
-      case AuthStatus.unknown:
-        if (auth.restoreError != null) {
-          return _RestoreError(
-            message: auth.restoreError!,
-            onRetry: () => auth.retryRestore(),
-          );
-        }
-        return const Scaffold(body: Center(child: CircularProgressIndicator()));
-      case AuthStatus.authenticated:
-        return const AppShellProviders();
-      case AuthStatus.unauthenticated:
-        return const LoginScreen();
+/// Sends password-reset links to the right screen. The web host rewrites unknown paths
+/// to index.html, so the original path and query are still readable here.
+Widget _homeForUri() {
+  if (kIsWeb) {
+    final uri = Uri.base;
+    if (uri.path == '/reset-password') {
+      return ForgotPasswordScreen(initialToken: uri.queryParameters['token']);
     }
   }
-}
-
-class _RestoreError extends StatelessWidget {
-  const _RestoreError({required this.message, required this.onRetry});
-
-  final String message;
-  final VoidCallback onRetry;
-
-  @override
-  Widget build(BuildContext context) {
-    return Scaffold(
-      body: Center(
-        child: Padding(
-          padding: const EdgeInsets.all(24),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              const Icon(Icons.cloud_off_outlined, size: 48),
-              const SizedBox(height: 16),
-              Text(message, textAlign: TextAlign.center),
-              const SizedBox(height: 20),
-              FilledButton(onPressed: onRetry, child: const Text('Try again')),
-              TextButton(
-                onPressed: () => context.read<AuthProvider>().logout(),
-                child: const Text('Log out'),
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
+  return const MainGate();
 }
 
 /// Shown by [ErrorWidget.builder] when the widget tree throws. Deliberately

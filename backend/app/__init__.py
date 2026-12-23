@@ -1,16 +1,22 @@
 import os
 
 from flask import Flask, jsonify, request
-from sqlalchemy import text
+from flask_jwt_extended import get_jwt_identity, verify_jwt_in_request
 from werkzeug.middleware.proxy_fix import ProxyFix
 
 from config import Config
-from .extensions import db, jwt, cors, limiter
+from .extensions import db, jwt, cors, limiter, migrate
 
 
 def create_app(config_class=Config):
     app = Flask(__name__)
     app.config.from_object(config_class)
+
+    # Correlation ids and request logging (never bodies, query strings, or
+    # personal data).
+    from .logging_config import configure_logging
+
+    configure_logging(app)
 
     # Trust only the configured number of reverse proxies.
     hops = int(app.config.get("PROXY_FIX_HOPS") or 0)
@@ -60,6 +66,9 @@ def create_app(config_class=Config):
     # Initialize extensions.
     db.init_app(app)
     jwt.init_app(app)
+    # Alembic migrations are the only supported way to change the schema.
+    # Tests build a throwaway SQLite schema explicitly (see tests/conftest.py).
+    migrate.init_app(app, db)
 
     # Flask-Limiter is a module-level singleton.
     limiter.enabled = bool(
@@ -71,12 +80,19 @@ def create_app(config_class=Config):
 
     limiter.init_app(app)
 
-    # Configure CORS for API routes.
+    # Configure CORS for API routes. Exact origins only; a development
+    # localhost regex (when configured) is appended as a regex entry, which
+    # Flask-CORS recognises by its regex metacharacters.
+    cors_origins = list(app.config.get("CORS_ORIGINS") or [])
+    cors_regex = app.config.get("CORS_ORIGIN_REGEX")
+    if cors_regex:
+        cors_origins.append(cors_regex)
+
     cors.init_app(
         app,
         resources={
             r"/api/*": {
-                "origins": app.config["CORS_ORIGINS"],
+                "origins": cors_origins,
             }
         },
         allow_headers=[
@@ -94,6 +110,10 @@ def create_app(config_class=Config):
         ],
         supports_credentials=True,
     )
+
+    from .cache import init_reference_cache
+
+    init_reference_cache(app)
 
     # Register application blueprints.
     from .auth import auth_bp
@@ -116,10 +136,69 @@ def create_app(config_class=Config):
     app.register_blueprint(notifications_bp)
     app.register_blueprint(insights_bp)
 
-    # Health check.
+    # Health checks. ``/api/health`` is a liveness probe (process is up);
+    # ``/api/ready`` also verifies the database connection (readiness).
     @app.get("/api/health")
     def health():
         return jsonify(status="ok")
+
+    @app.get("/api/ready")
+    def ready():
+        from sqlalchemy import text
+
+        try:
+            db.session.execute(text("SELECT 1"))
+        except Exception:
+            db.session.rollback()
+            app.logger.exception("Readiness check failed: database unavailable")
+            return jsonify(status="unavailable"), 503
+        return jsonify(status="ready")
+
+    # Consent gate: an authenticated user must have accepted the current
+    # policy before using product endpoints. Authentication endpoints stay
+    # reachable so a user can accept, log out, reset a password, or delete the
+    # account without first granting fresh consent.
+    consent_exempt_prefixes = (
+        "/api/auth/",
+        "/api/health",
+        "/api/ready",
+        "/api/activities/options",
+    )
+
+    @app.before_request
+    def require_current_consent():
+        if request.method == "OPTIONS":
+            return None
+        path = request.path or ""
+        if not path.startswith("/api/"):
+            return None
+        if any(path.startswith(prefix) for prefix in consent_exempt_prefixes):
+            return None
+
+        # Public endpoints remain public: an anonymous request has no identity
+        # to check. Invalid/expired tokens are rejected by the JWT handlers.
+        try:
+            verify_jwt_in_request(optional=True)
+            identity = get_jwt_identity()
+        except Exception:
+            return None
+        if identity is None:
+            return None
+
+        from .consent import consent_required_response, has_current_consent
+        from .models import User
+
+        try:
+            user = db.session.get(User, int(identity))
+        except (TypeError, ValueError):
+            return None
+        if user is None:
+            # Deleted users are rejected by the JWT blocklist loader; do not
+            # turn that into a consent response.
+            return None
+        if not has_current_consent(user):
+            return consent_required_response()
+        return None
 
     # Centralized JSON error handling.
     from .errors import (
@@ -145,6 +224,7 @@ def create_app(config_class=Config):
         resp.headers.setdefault(
             "Referrer-Policy", "no-referrer"
         )
+        # Private by default; only public reference data opts in to caching.
         resp.headers.setdefault("Cache-Control", "no-store")
 
         # Apply HSTS only to HTTPS requests recognized by Flask.
@@ -175,36 +255,55 @@ def create_app(config_class=Config):
 
     @jwt.token_in_blocklist_loader
     def is_token_revoked(jwt_header, jwt_payload):
+        # The consent gate and @jwt_required both verify the same token within
+        # one request. Remember the answer on the request itself (never beyond
+        # it), so the second check does not repeat the database work.
+        jti = jwt_payload.get("jti")
+        verdicts = request.environ.setdefault("ecotrack.token_verdicts", {})
+
+        if jti is None or jti not in verdicts:
+            verdict = _check_revoked(jwt_payload)
+            if jti is None:
+                return verdict
+            verdicts[jti] = verdict
+        return verdicts[jti]
+
+    def _check_revoked(jwt_payload):
         from .models import TokenBlocklist, User
 
         jti = jwt_payload.get("jti")
-        jti_revoked = False
+        blocked = (
+            db.session.query(TokenBlocklist.id)
+            .filter(TokenBlocklist.jti == jti)
+            .exists()
+        )
 
-        if jti:
-            jti_revoked = (
-                db.session.query(TokenBlocklist.id)
-                .filter_by(jti=jti)
-                .first()
-                is not None
-            )
-
-        if jti_revoked:
-            return True
-
-        # Password changes and resets invalidate older tokens
-        # by incrementing users.token_version.
+        # Password changes and resets invalidate older tokens.
         sub = jwt_payload.get("sub")
 
         if not sub:
-            return False
+            return bool(jti and db.session.query(blocked).scalar())
 
         try:
-            user = db.session.get(User, int(sub))
+            uid = int(sub)
         except (TypeError, ValueError):
             return True
 
-        if user is None:
-            return False
+        # The user and the blocklist are read together in one round trip.
+        row = db.session.query(User, blocked).filter(User.id == uid).first()
+
+        # Reject tokens belonging to deleted users.
+        if row is None:
+            return True
+
+        user, jti_revoked = row
+
+        # The session only holds weak references. Keeping this one for the
+        # rest of the request lets later User lookups reuse the loaded row.
+        request.environ["ecotrack.user"] = user
+
+        if jti_revoked:
+            return True
 
         # Tokens issued before the tv claim existed default to version 0.
         tv = jwt_payload.get("tv", 0)
@@ -218,91 +317,26 @@ def create_app(config_class=Config):
     def revoked_token(jwt_header, jwt_payload):
         return jsonify(error=MSG_UNAUTHORIZED), 401
 
-    # Initialize database tables and perform startup maintenance.
+    # Initialize models and perform startup checks/maintenance.
+    # Schema changes must be handled through database migrations.
     with app.app_context():
         from . import models  # noqa: F401
 
-        db.create_all()
+        # Refuse to serve production traffic as the schema owner/superuser.
+        from .db_guard import verify_runtime_db_role
 
-        # TEMPORARY DATABASE DIAGNOSTICS.
-        # Remove this block after confirming the production database.
-        if db.engine.dialect.name == "postgresql":
-            result = db.session.execute(
-                text(
-                    """
-                    SELECT
-                        current_database() AS database_name,
-                        current_schema() AS schema_name,
-                        current_user AS database_user,
-                        inet_server_addr() AS server_address
-                    """
-                )
-            ).mappings().one()
+        verify_runtime_db_role(app)
 
-            app.logger.warning(
-                "DATABASE DIAGNOSTIC: database=%s, schema=%s, "
-                "user=%s, server=%s",
-                result["database_name"],
-                result["schema_name"],
-                result["database_user"],
-                result["server_address"],
-            )
+        # Skip database maintenance during tests because test fixtures
+        # explicitly initialize their own temporary database schemas.
+        if not app.config.get("TESTING"):
+            from .maintenance import prune_expired_tokens
 
-            user_count = db.session.execute(
-                text("SELECT COUNT(*) FROM public.users")
-            ).scalar_one()
-
-            app.logger.warning(
-                "DATABASE DIAGNOSTIC: public.users row count=%s",
-                user_count,
-            )
-
-        # Add missing columns to existing PostgreSQL tables.
-        # CREATE TABLE IF NOT EXISTS does not add missing columns.
-        if db.engine.dialect.name == "postgresql":
-            db.session.execute(
-                text(
-                    "ALTER TABLE users "
-                    "ADD COLUMN IF NOT EXISTS token_version "
-                    "INTEGER NOT NULL DEFAULT 0"
-                )
-            )
-
-            # Terms and Privacy consent fields.
-            db.session.execute(
-                text(
-                    "ALTER TABLE users "
-                    "ADD COLUMN IF NOT EXISTS terms_accepted "
-                    "BOOLEAN NOT NULL DEFAULT FALSE"
-                )
-            )
-
-            db.session.execute(
-                text(
-                    "ALTER TABLE users "
-                    "ADD COLUMN IF NOT EXISTS terms_accepted_at TIMESTAMP"
-                )
-            )
-
-            db.session.execute(
-                text(
-                    "ALTER TABLE users "
-                    "ADD COLUMN IF NOT EXISTS policy_version VARCHAR(20)"
-                )
-            )
-
-            db.session.commit()
-
-        # Remove expired token blocklist and password-reset records.
-        from .maintenance import prune_expired_tokens
-
-        try:
-            prune_expired_tokens()
-        except Exception:
-            db.session.rollback()
-            app.logger.exception(
-                "Startup token prune failed"
-            )
+            try:
+                prune_expired_tokens()
+            except Exception:
+                db.session.rollback()
+                app.logger.exception("Startup token prune failed")
 
     # Start the scheduler only when explicitly enabled.
     if (

@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../services/activity_api.dart';
 import '../services/api_service.dart';
+import '../services/error_messages.dart';
 
 /// A local queue for activities logged while offline. Backed by
 /// SharedPreferences so it survives app restarts and needs no native plugin.
@@ -34,42 +35,62 @@ class OfflineQueue {
     await prefs.setString(_key, jsonEncode(items));
   }
 
-  static Future<void> add(Map<String, dynamic> item) async {
-    final items = await load();
-    items.add(item);
-    await _save(items);
+  /// Reads and rewrites happen one at a time, so an entry added during a sync
+  /// is never overwritten.
+  static Future<void> _lastWrite = Future.value();
+
+  static Future<void> _update(
+    List<Map<String, dynamic>> Function(List<Map<String, dynamic>>) change,
+  ) {
+    final write = _lastWrite.then((_) async => _save(change(await load())));
+    _lastWrite = write.catchError((_) {});
+    return write;
   }
 
-  static Future<void> clear() => _save(const []);
+  /// [owner] is the signed-in user. The queue is shared by everyone who uses
+  /// this device, and an entry must only ever be sent to its owner's account.
+  static Future<void> add(Map<String, dynamic> item, {int? owner}) =>
+      _update((items) => [...items, {...item, 'owner': ?owner}]);
 
-  /// Try to send every queued item. Returns how many were synced. Items that
-  /// still fail because the server is unreachable stay queued.
+  static Future<void> clear() => _update((_) => const []);
+
+  /// Queued entries that belong to [userId]. Entries saved before owners were
+  /// recorded have none and count as the current user's.
+  static Future<List<Map<String, dynamic>>> pendingFor(int? userId) async => [
+    for (final item in await load())
+      if (item['owner'] == null || item['owner'] == userId) item,
+  ];
+
+  static const _batchSize = 50;
+
+  /// Sends the user's queued entries in batches. Returns how many left the
+  /// queue. An entry the server rejects as invalid is dropped so it cannot
+  /// block the rest; if a whole request fails, everything in it stays queued.
   static Future<int> flush(ApiService api) async {
-    final items = await load();
-    if (items.isEmpty) return 0;
-    final remaining = <Map<String, dynamic>>[];
-    int synced = 0;
-    for (final item in items) {
+    var synced = 0;
+    while (true) {
+      final batch = (await pendingFor(api.userId)).take(_batchSize).toList();
+      if (batch.isEmpty) return synced;
       try {
-        await api.createActivity(
-          category: item['category'] as String,
-          type: item['type'] as String,
-          quantity: (item['quantity'] as num).toDouble(),
-          date: item['date'] as String,
-          resend: true, // may already be applied if a prior flush's response was lost
-        );
-        synced++;
-      } on ApiException catch (e) {
-        if (isNetworkError(e)) {
-          remaining.add(item);
-        } else {
-          // Permanent failure (validation). Drop it so it does not block sync.
-          synced++;
+        final results = await api.createActivities([
+          for (final item in batch) {...item}..remove('owner'),
+        ]);
+        for (final result in results.where((r) => r['ok'] != true)) {
+          logTechnicalError('offline entry rejected', result['error'] ?? '');
         }
+      } on ApiException catch (e, st) {
+        logTechnicalError('offline sync', e, st);
+        return synced;
       }
+      final sent = batch.map(jsonEncode).toList();
+      await _update(
+        (items) => [
+          for (final item in items)
+            if (!sent.remove(jsonEncode(item))) item,
+        ],
+      );
+      synced += batch.length;
     }
-    await _save(remaining);
-    return synced;
   }
 }
 
@@ -96,7 +117,7 @@ Future<Map<String, dynamic>?> createActivityOrQueue(
         'type': type,
         'quantity': quantity,
         'date': date,
-      });
+      }, owner: api.userId);
       return null;
     }
     rethrow;

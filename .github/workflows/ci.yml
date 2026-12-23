@@ -1,0 +1,105 @@
+name: CI
+
+on:
+  push:
+    branches: ["main", "security-hardening"]
+  pull_request:
+    branches: ["main", "security-hardening"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    name: Backend tests and migrations
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    services:
+      postgres:
+        # Disposable CI database only. Never point CI at a real deployment.
+        image: postgres:16
+        env:
+          POSTGRES_USER: ecotrack_ci
+          POSTGRES_PASSWORD: ecotrack_ci_password
+          POSTGRES_DB: ecotrack_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U ecotrack_ci -d ecotrack_ci"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+
+    env:
+      PYTHON_VERSION: "3.12.7"
+      DATABASE_URL: postgresql://ecotrack_ci:ecotrack_ci_password@localhost:5432/ecotrack_ci
+      MIGRATION_DATABASE_URL: postgresql://ecotrack_ci:ecotrack_ci_password@localhost:5432/ecotrack_ci
+      # CI-only signing key. Never reuse this value anywhere real.
+      JWT_SECRET_KEY: ci-only-jwt-secret-key-not-for-production-use
+      ENVIRONMENT: development
+      FLASK_DEBUG: "0"
+      FLASK_APP: run.py
+      # Email is captured by the in-process outbox; no provider credentials.
+      MAIL_SUPPRESS_SEND: "true"
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: backend/requirements*.txt
+
+      - name: Install dependencies
+        working-directory: backend
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.txt
+          pip check
+
+      - name: Apply migrations to a fresh database
+        working-directory: backend
+        run: |
+          flask db upgrade
+          flask db current
+
+      - name: Run backend tests
+        working-directory: backend
+        # conftest.py forces in-memory SQLite, so these tests never touch the
+        # PostgreSQL service above or any deployed database.
+        run: python -m pytest -q
+
+  frontend:
+    name: Flutter analyze and tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: "3.44.8"
+          channel: stable
+          cache: true
+
+      - name: Install dependencies
+        working-directory: frontend
+        run: flutter pub get
+
+      - name: Analyze
+        working-directory: frontend
+        run: flutter analyze
+
+      - name: Test
+        working-directory: frontend
+        run: flutter test

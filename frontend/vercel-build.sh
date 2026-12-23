@@ -19,7 +19,9 @@ flutter config --no-analytics
 flutter pub get
 
 echo "Building EcoTrack for web..."
-flutter build web --release
+# vercel.json enforces a CSP that blocks www.gstatic.com, so CanvasKit must be
+# served from our own origin. Without this flag the page stays blank.
+flutter build web --release --no-web-resources-cdn
 
 test -f build/web/index.html
 echo "EcoTrack web build completed successfully."

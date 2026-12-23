@@ -19,6 +19,7 @@ export 'neon.dart'
         TintedIcon,
         PillSegmented,
         ecoSnack,
+        showIfFailed,
         SkeletonBox,
         SkeletonCard,
         HomeSkeleton;

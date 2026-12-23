@@ -54,7 +54,7 @@ class AchievementsScreen extends StatelessWidget {
             if (provider.loading && provider.achievements.isEmpty)
               const Padding(
                 padding: EdgeInsets.all(40),
-                child: HomeSkeleton(),
+                child: HomeSkeleton(embedded: true),
               )
             else if (provider.error != null && provider.achievements.isEmpty)
               _ErrorState(message: provider.error!, onRetry: provider.load)

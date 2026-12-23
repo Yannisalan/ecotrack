@@ -75,8 +75,12 @@ class AppTheme {
   static const double smallRadius = 12;
   static const double fieldRadius = 14;
 
-  static ThemeData light() => _build(EcoColors.light);
-  static ThemeData dark() => _build(EcoColors.dark);
+  // Building a theme resolves every text style, so each is built once.
+  static final ThemeData _light = _build(EcoColors.light);
+  static final ThemeData _dark = _build(EcoColors.dark);
+
+  static ThemeData light() => _light;
+  static ThemeData dark() => _dark;
 
   static ThemeData _build(EcoColors eco) {
     final isDark = eco.brightness == Brightness.dark;

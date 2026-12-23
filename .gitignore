@@ -18,3 +18,7 @@ build/
 .neon
 .DS_Store
 FINAL_REPORT.md
+
+# Local database dumps and Flask instance data never belong in Git.
+backups/
+backend/instance/

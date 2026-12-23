@@ -19,10 +19,15 @@ class User(db.Model):
     # rejected by the blocklist loader, which logs every session out.
     token_version = db.Column(db.Integer, nullable=False, default=0, server_default="0")
     # Consent captured at registration. The version pins the accepted document
-    # ("2026-10-21"); the timestamp is UTC.
+    # ("2026-10-21"); the timestamp is UTC. ``Consent`` keeps the full,
+    # versioned audit trail; these columns remain for backwards compatibility.
     terms_accepted = db.Column(db.Boolean, nullable=False, default=False, server_default="0")
     terms_accepted_at = db.Column(db.DateTime)
     policy_version = db.Column(db.String(20))
+    # IANA timezone (e.g. "Asia/Kolkata"). NULL means "server local time",
+    # which preserves the behaviour of accounts created before timezones were
+    # captured.
+    timezone = db.Column(db.String(64))
     created_at = db.Column(db.DateTime, default=_utcnow)
 
     activities = db.relationship("Activity", backref="user", cascade="all, delete-orphan")
@@ -41,6 +46,7 @@ class User(db.Model):
             "email": self.email,
             "terms_accepted": bool(self.terms_accepted),
             "policy_version": self.policy_version,
+            "timezone": self.timezone,
             "created_at": self.created_at.isoformat(),
         }
 
@@ -50,14 +56,18 @@ class Activity(db.Model):
     __tablename__ = "activities"
 
     id = db.Column(db.Integer, primary_key=True)
-    user_id = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=False, index=True)
+    user_id = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=False)
     category = db.Column(db.String(20), nullable=False)   # transport | electricity | water | waste
     type = db.Column(db.String(50), nullable=False)       # e.g. car, bus, ac, recycling
     quantity = db.Column(db.Float, nullable=False)
     unit = db.Column(db.String(20), nullable=False)       # km, kWh, litres, kg
     co2_kg = db.Column(db.Float, default=0.0)
-    date = db.Column(db.Date, default=date.today, index=True)
+    date = db.Column(db.Date, default=date.today)
     created_at = db.Column(db.DateTime, default=_utcnow)
+    __table_args__ = (
+        db.Index("ix_activities_user_date", "user_id", "date"),
+        db.Index("ix_activities_user_category", "user_id", "category"),
+    )
 
     def to_dict(self):
         return {
@@ -119,6 +129,9 @@ class Goal(db.Model):
     end_date = db.Column(db.Date)
     status = db.Column(db.String(16), default='active')  # active, completed, expired, cancelled
     created_at = db.Column(db.DateTime, default=_utcnow)
+    __table_args__ = (
+        db.Index("ix_goals_user_status", "user_id", "status"),
+    )
 
 class UserPoints(db.Model):
     __tablename__ = 'user_points'
@@ -133,6 +146,9 @@ class PointsLedger(db.Model):
     points = db.Column(db.Integer, nullable=False)
     reason = db.Column(db.String(128))
     created_at = db.Column(db.DateTime, default=_utcnow)
+    __table_args__ = (
+        db.Index("ix_points_ledger_user_created", "user_id", "created_at"),
+    )
 
 class EcoScoreHistory(db.Model):
     __tablename__ = 'eco_score_history'
@@ -181,7 +197,7 @@ class Notification(db.Model):
 
     id = db.Column(db.Integer, primary_key=True)
     user_id = db.Column(db.Integer, db.ForeignKey('users.id', ondelete='CASCADE'),
-                        nullable=False, index=True)
+                        nullable=False)
     code = db.Column(db.String(64), nullable=False)
     type = db.Column(db.String(32), nullable=False, default='info')
     severity = db.Column(db.String(16), nullable=False, default='info')
@@ -193,6 +209,12 @@ class Notification(db.Model):
     dismissed_at = db.Column(db.DateTime)
     __table_args__ = (
         db.UniqueConstraint('user_id', 'dedupe_key', name='uq_notification_dedupe'),
+        # The inbox: newest first, dismissed rows excluded.
+        db.Index(
+            'ix_notifications_user_inbox', 'user_id', 'created_at',
+            postgresql_where=db.text('dismissed_at IS NULL'),
+            sqlite_where=db.text('dismissed_at IS NULL'),
+        ),
     )
 
 
@@ -248,3 +270,25 @@ class PasswordResetToken(db.Model):
     created_at = db.Column(db.DateTime, default=_utcnow)
     expires_at = db.Column(db.DateTime, nullable=False)
     used_at = db.Column(db.DateTime)
+
+
+class Consent(db.Model):
+    """Versioned, affirmative consent audit trail.
+
+    One row per (user, policy version). ``ip_hash`` is a salted hash of the
+    client address, never the address itself, and the user agent is truncated
+    for the same reason: the legal evidence is *that* consent was given, not a
+    profile of the device that gave it.
+    """
+    __tablename__ = 'consents'
+
+    id = db.Column(db.Integer, primary_key=True)
+    user_id = db.Column(db.Integer, db.ForeignKey('users.id', ondelete='CASCADE'),
+                        nullable=False, index=True)
+    policy_version = db.Column(db.String(20), nullable=False)
+    accepted_at = db.Column(db.DateTime, default=_utcnow, nullable=False)
+    ip_hash = db.Column(db.String(64))
+    user_agent = db.Column(db.String(255))
+    __table_args__ = (
+        db.UniqueConstraint('user_id', 'policy_version', name='uq_consent_user_version'),
+    )

@@ -12,19 +12,22 @@ Design notes
   user + challenge + period key) records completion and unlocks the points
   exactly once, even if a request is retried.
 """
+from collections import namedtuple
 from datetime import date, timedelta
 
-from sqlalchemy import func
-
+from .cache import reference_cache
+from . import engagement
 from .extensions import db
 from .models import (
-    Activity,
     Challenge,
     ChallengePeriod,
     PointsLedger,
+    User,
     UserPoints,
     _utcnow,
 )
+from .snapshot import load_snapshot
+from .timeutil import today_for_user
 
 CHALLENGES = [
     {
@@ -97,6 +100,10 @@ CHALLENGES = [
 
 _SPEC_BY_CODE = {spec["code"]: spec for spec in CHALLENGES}
 
+DEFINITIONS_CACHE_KEY = "challenge_definitions"
+# Plain values, not ORM rows: cached entries outlive the session.
+Definition = namedtuple("Definition", "id code title description reward_points")
+
 
 def period_window(period, today=None):
     """Return ``(start, end, period_key)`` for the current window of ``period``."""
@@ -109,77 +116,27 @@ def period_window(period, today=None):
     return start, end, f"{iso[0]}-W{iso[1]:02d}"
 
 
-def progress_for_all(uid, today=None):
-    """Progress for every code-defined challenge in a fixed number of queries.
+def progress_for_all(uid, today=None, snapshot=None):
+    """Progress for every code-defined challenge, as ``{code: progress}``.
 
-    Returns ``{code: progress}``. Instead of one activity aggregate per
-    challenge (13 round-trips), this computes the daily and weekly windows with
-    three grouped queries total:
-
-    * daily window, grouped by category -> powers all ``logs`` daily challenges
-    * weekly window, distinct date + category -> ``days`` / ``categories``
-    * weekly transport log count -> the single weekly ``logs`` challenge
-
-    Every value is derived directly from the same ``Activity`` rows the old
-    per-challenge lookup used, so a batched value always equals it.
+    Everything comes from one activity snapshot. Without one, only the current
+    week is loaded (it always contains today).
     """
-    today = today or date.today()
-    progress = {spec["code"]: 0 for spec in CHALLENGES}
+    today = today or today_for_user(uid)
+    if snapshot is None:
+        week_start, week_end, _ = period_window("weekly", today)
+        snapshot = load_snapshot(uid, week_start, week_end)
 
-    # --- Daily window: one grouped query gives every daily count. ---
-    day_start, day_end, _ = period_window("daily", today)
-    daily_rows = (
-        db.session.query(Activity.category, func.count(Activity.id))
-        .filter(
-            Activity.user_id == uid,
-            Activity.date >= day_start,
-            Activity.date <= day_end,
-        )
-        .group_by(Activity.category)
-        .all()
-    )
-    per_category = {category: count for category, count in daily_rows}
-    daily_total = sum(per_category.values())
-
-    # --- Weekly window: distinct days, distinct categories, transport count. ---
-    week_start, week_end, _ = period_window("weekly", today)
-    week_base = (
-        Activity.user_id == uid,
-        Activity.date >= week_start,
-        Activity.date <= week_end,
-    )
-    distinct_days, distinct_categories = (
-        db.session.query(
-            func.count(func.distinct(Activity.date)),
-            func.count(func.distinct(Activity.category)),
-        )
-        .filter(*week_base)
-        .one()
-    )
-    weekly_transport = (
-        Activity.query.filter(*week_base, Activity.category == "transport").count()
-    )
-
+    progress = {}
     for spec in CHALLENGES:
-        metric = spec["metric"]
-        category = spec.get("category")
-        if metric == "logs":
-            if spec["period"] == "daily":
-                progress[spec["code"]] = (
-                    per_category.get(category, 0) if category else daily_total
-                )
-            elif category:
-                progress[spec["code"]] = weekly_transport
-            else:
-                # A weekly, uncategorized log-count challenge would need its own
-                # count; none is defined today, so leave it at 0 rather than
-                # issuing a query per spec.
-                progress[spec["code"]] = 0
-        elif metric == "days":
-            progress[spec["code"]] = distinct_days or 0
-        elif metric == "categories":
-            progress[spec["code"]] = distinct_categories or 0
-
+        start, end, _ = period_window(spec["period"], today)
+        if spec["metric"] == "logs":
+            value = snapshot.entries(start, end, spec.get("category"))
+        elif spec["metric"] == "days":
+            value = snapshot.active_days(start, end)
+        else:  # categories
+            value = len(snapshot.categories(start, end))
+        progress[spec["code"]] = value
     return progress
 
 
@@ -208,58 +165,94 @@ def ensure_definitions():
             changed = True
     if changed:
         db.session.commit()
+        reference_cache().invalidate(DEFINITIONS_CACHE_KEY)
+
+
+def definitions():
+    """Challenge definitions keyed by code (cached, shared by all users)."""
+    return reference_cache().get_or_load(DEFINITIONS_CACHE_KEY, _load_definitions)
+
+
+def _load_definitions():
+    ensure_definitions()
+    return {
+        c.code: Definition(c.id, c.code, c.title, c.description, c.reward_points)
+        for c in Challenge.query
+    }
+
+
+def _current_periods(uid, specs, today):
+    """This user's rows for the current windows, keyed by challenge id."""
+    keys = {
+        specs[spec["code"]].id: period_window(spec["period"], today)[2]
+        for spec in CHALLENGES
+        if spec["code"] in specs
+    }
+    if not keys:
+        return {}
+    rows = ChallengePeriod.query.filter(
+        ChallengePeriod.user_id == uid,
+        ChallengePeriod.challenge_id.in_(list(keys)),
+        ChallengePeriod.period_key.in_(set(keys.values())),
+    )
+    return {
+        row.challenge_id: row
+        for row in rows
+        if row.period_key == keys[row.challenge_id]
+    }
 
 
 def _credit(uid, points, code, period_key):
-    account = UserPoints.query.filter_by(user_id=uid).first()
-    if account is None:
-        account = UserPoints(user_id=uid, total_points=0)
-        db.session.add(account)
+    account = engagement.get_or_create(UserPoints, uid)
     account.total_points = (account.total_points or 0) + points
     db.session.add(PointsLedger(
         user_id=uid, points=points, reason=f"challenge:{code}:{period_key}"
     ))
 
 
-def evaluate_challenges(uid):
-    """Award points for any challenge whose target is met this period.
+def lock_progress(uid):
+    """Serialise progress updates for one user until the transaction ends.
+
+    Streaks, points, awards and notifications are read, compared and written
+    back. Simultaneous requests from the same user would otherwise insert the
+    same rows twice or overwrite each other's totals. ``FOR NO KEY UPDATE``
+    does not conflict with the lock a new activity takes on its owner, and
+    other users are never blocked. (SQLite ignores it; it has one writer.)
+    """
+    # Seeding the definitions the first time commits, which would release the
+    # lock, so make sure they are loaded beforehand.
+    definitions()
+    engagement.definitions()
+    db.session.query(User.id).filter(User.id == uid).with_for_update(
+        key_share=True
+    ).first()
+
+
+def award_challenges(uid, snapshot, today):
+    """Credit every challenge whose target is met. The caller holds
+    ``lock_progress`` and commits.
 
     Idempotent: each (user, challenge, period) is credited exactly once.
     Returns the list of challenge codes credited by this call.
     """
-    ensure_definitions()
-    specs = {c.code: c for c in Challenge.query.all()}
-    progress = progress_for_all(uid)
+    specs = definitions()
+    progress = progress_for_all(uid, today, snapshot)
+    due = [
+        spec
+        for spec in CHALLENGES
+        if spec["code"] in specs and progress[spec["code"]] >= spec["target"]
+    ]
+    if not due:
+        return []
+
+    periods = _current_periods(uid, specs, today)
     awarded = []
-
-    # Preload this user's current-period completion rows in one query.
-    keys = {}
-    for spec in CHALLENGES:
-        row = specs.get(spec["code"])
-        if row is not None:
-            _, _, key = period_window(spec["period"])
-            keys[row.id] = key
-    periods = {}
-    if keys:
-        for row in ChallengePeriod.query.filter(
-            ChallengePeriod.user_id == uid,
-            ChallengePeriod.challenge_id.in_(list(keys)),
-        ).all():
-            if row.period_key == keys.get(row.challenge_id):
-                periods[row.challenge_id] = row
-
-    for spec in CHALLENGES:
-        row = specs.get(spec["code"])
-        if row is None:
-            continue
-        _, _, key = period_window(spec["period"])
-        if progress.get(spec["code"], 0) < spec["target"]:
-            continue
-
+    for spec in due:
+        row = specs[spec["code"]]
         period = periods.get(row.id)
         if period is not None and period.completed:
             continue
-
+        _, _, key = period_window(spec["period"], today)
         if period is None:
             period = ChallengePeriod(
                 user_id=uid, challenge_id=row.id, period_key=key
@@ -269,47 +262,24 @@ def evaluate_challenges(uid):
         period.completed_at = _utcnow()
         _credit(uid, row.reward_points, row.code, key)
         awarded.append(row.code)
-
-    if awarded:
-        db.session.commit()
-        # Challenge completions can unlock challenge badges / points badges.
-        from .engagement import evaluate
-        evaluate(uid)
     return awarded
 
 
-def summary(uid):
+def summary(uid, today=None, snapshot=None):
     """Per-challenge view for the current period, with live progress."""
-    ensure_definitions()
-    specs = {c.code: c for c in Challenge.query.all()}
-    progress = progress_for_all(uid)
-
-    # Fetch every completion row for this user's current period keys in one
-    # round-trip instead of one lookup per challenge.
-    keys = {}
-    for spec in CHALLENGES:
-        row = specs.get(spec["code"])
-        if row is None:
-            continue
-        _, _, key = period_window(spec["period"])
-        keys[row.id] = key
-    completed = {}
-    if keys:
-        rows = ChallengePeriod.query.filter(
-            ChallengePeriod.user_id == uid,
-            ChallengePeriod.challenge_id.in_(list(keys)),
-            ChallengePeriod.completed.is_(True),
-        ).all()
-        for row in rows:
-            if keys.get(row.challenge_id) == row.period_key:
-                completed[row.challenge_id] = True
+    specs = definitions()
+    today = today or today_for_user(uid)
+    progress = progress_for_all(uid, today, snapshot)
+    # One lookup covers the completion state of every challenge.
+    periods = _current_periods(uid, specs, today)
+    completed = {cid for cid, row in periods.items() if row.completed}
 
     out = []
     for spec in CHALLENGES:
         row = specs.get(spec["code"])
         if row is None:
             continue
-        start, end, key = period_window(spec["period"])
+        start, end, key = period_window(spec["period"], today)
         reached = progress.get(row.code, 0)
         out.append({
             "code": row.code,
@@ -320,7 +290,7 @@ def summary(uid):
             "target": spec["target"],
             "reward_points": row.reward_points,
             "progress": min(reached, spec["target"]),
-            "completed": bool(completed.get(row.id)),
+            "completed": row.id in completed,
             "period_key": key,
             "window_start": start.isoformat(),
             "window_end": end.isoformat(),

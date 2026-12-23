@@ -1,4 +1,5 @@
 import os
+import re
 from datetime import timedelta
 from pathlib import Path
 from urllib.parse import quote_plus
@@ -38,20 +39,50 @@ def validate_jwt_secret(secret):
     return secret
 
 
+def normalize_database_url(url):
+    """Normalise a Postgres URL for the psycopg 3 SQLAlchemy driver."""
+    if not url:
+        return url
+    if url.startswith("postgres://"):
+        return url.replace("postgres://", "postgresql+psycopg://", 1)
+    if url.startswith("postgresql://"):
+        return url.replace("postgresql://", "postgresql+psycopg://", 1)
+    return url
+
+
 def _database_uri():
     url = os.getenv("DATABASE_URL")
     if url:
-        if url.startswith("postgres://"):
-            url = url.replace("postgres://", "postgresql+psycopg://", 1)
-        elif url.startswith("postgresql://"):
-            url = url.replace("postgresql://", "postgresql+psycopg://", 1)
-        return url
+        return normalize_database_url(url)
     return (
         f"postgresql+psycopg://{os.getenv('DB_USER', 'postgres')}:"
         f"{quote_plus(os.getenv('DB_PASSWORD', ''))}"
         f"@{os.getenv('DB_HOST', 'localhost')}:{os.getenv('DB_PORT', '5432')}"
         f"/{os.getenv('DB_NAME', 'ecotrack')}"
     )
+
+
+def _is_production():
+    return os.getenv("ENVIRONMENT", "development").strip().lower() in (
+        "production", "prod"
+    )
+
+
+def _migration_database_uri():
+    """The role used only by Alembic (schema owner/migrator).
+
+    Application traffic must use ``DATABASE_URL``. Keeping the migrator
+    credentials in a separate variable means a compromised runtime process
+    cannot run DDL.
+
+    In production there is no fallback: the result is ``None`` when the
+    variable is unset. The web service does not need it, and migrations refuse
+    to run without it (see ``migrations/env.py``).
+    """
+    url = (os.getenv("MIGRATION_DATABASE_URL") or "").strip()
+    if not url and not _is_production():
+        url = os.getenv("DATABASE_URL")
+    return normalize_database_url(url) or None
 
 
 def _engine_options(uri):
@@ -69,10 +100,13 @@ def _cors_origins():
     ``https://app.example.com``.
 
     Safety rules:
-    - Wildcards are not supported at all. An entry containing ``*`` is dropped
-      with a warning, because a wildcard allowlist lets any site on the
-      internet drive the API with the user's cookies. A bare ``*`` is just
-      another dropped entry.
+    - Wildcard host entries are not supported. An entry containing ``*`` is
+      dropped, because a wildcard allowlist lets any site on the internet drive
+      the API with the user's cookies. The one intentional exception is a
+      localhost development URL with a random port (``http://localhost:*``),
+      which is converted into a narrowly scoped regex by
+      :func:`_cors_origin_regex` instead of being treated as a trust-anything
+      wildcard.
     - An unset or empty value yields an empty list, i.e. no cross-origin
       request is allowed. That is the right default for the recommended
       deployment, where the web app and the API share one origin and no
@@ -89,6 +123,14 @@ def _cors_origins():
         entry = part.strip()
         if not entry:
             continue
+        if _is_localhost_wildcard(entry):
+            warnings.warn(
+                f"Converting development CORS entry {entry!r} into a "
+                "localhost-only regex. Set CORS_ORIGIN_REGEX explicitly for "
+                "other patterns.",
+                RuntimeWarning,
+            )
+            continue
         if "*" in entry:
             warnings.warn(
                 f"Ignoring wildcard CORS origin {entry!r}: wildcards are not "
@@ -101,13 +143,56 @@ def _cors_origins():
     return origins
 
 
+_LOCALHOST_WILDCARD_RE = re.compile(
+    r"^https?://(localhost|127\.0\.0\.1):\*$"
+)
+
+
+def _is_localhost_wildcard(entry):
+    return bool(_LOCALHOST_WILDCARD_RE.match(entry or ""))
+
+
+def _cors_origin_regex():
+    """Optional regex for development origins (e.g. any localhost port).
+
+    ``CORS_ORIGIN_REGEX`` is used verbatim when set. Additionally, any
+    ``http://localhost:*`` / ``http://127.0.0.1:*`` entry in ``CORS_ORIGINS``
+    is folded into a single localhost-only regex. A bare ``*`` is never
+    accepted.
+    """
+    regex = (os.getenv("CORS_ORIGIN_REGEX") or "").strip()
+    raw = os.getenv("CORS_ORIGINS", "").strip()
+    if any(
+        _is_localhost_wildcard(part.strip())
+        for part in raw.split(",")
+        if part.strip()
+    ):
+        localhost_regex = r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$"
+        regex = f"({regex})|({localhost_regex})" if regex else localhost_regex
+    return regex or None
+
+
 class Config:
     SQLALCHEMY_DATABASE_URI = _database_uri()
+    # Only Alembic uses this. It defaults to DATABASE_URL in development. In
+    # production it is None unless set, and should stay unset on the web service.
+    MIGRATION_DATABASE_URL = _migration_database_uri()
     SQLALCHEMY_TRACK_MODIFICATIONS = False
     SQLALCHEMY_ENGINE_OPTIONS = _engine_options(SQLALCHEMY_DATABASE_URI)
 
+    # "production" enables the stricter startup checks (DB role ownership,
+    # required secrets). Everything else is treated as development.
+    ENVIRONMENT = os.getenv("ENVIRONMENT", "development").strip().lower()
+    IS_PRODUCTION = _is_production()
+
     FLASK_DEBUG = os.getenv("FLASK_DEBUG", "0") == "1"
     TESTING = os.getenv("TESTING", "0") == "1"
+
+    # Refuse to run application traffic as the schema owner in production.
+    # Set DB_ROLE_ENFORCEMENT=false only for a deliberate, documented exception.
+    DB_ROLE_ENFORCEMENT = os.getenv(
+        "DB_ROLE_ENFORCEMENT", "true" if IS_PRODUCTION else "false"
+    ).strip().lower() in ("1", "true", "yes", "on")
 
     # Fail fast instead of silently signing tokens with a well-known secret.
     # Tests set JWT_SECRET_KEY before importing the app; local dev gets it
@@ -144,6 +229,7 @@ class Config:
     )
 
     CORS_ORIGINS = _cors_origins()
+    CORS_ORIGIN_REGEX = _cors_origin_regex()
 
     # Cap request bodies so a client cannot exhaust memory with a huge JSON
     # payload before validation runs (413 is returned by the handler in
@@ -170,6 +256,7 @@ class Config:
     RATELIMIT_STORAGE_URI = os.getenv("RATELIMIT_STORAGE_URI", "memory://")
     # Default limit applied to every route that does not declare its own.
     RATELIMIT_DEFAULT = os.getenv("RATELIMIT_DEFAULT", "120 per minute")
+    RATELIMIT_HEADERS_ENABLED = True
 
     # Password reset: no SMTP integration exists, so the freshly minted reset
     # token is only echoed in the forgot-password response when enabled.
@@ -179,6 +266,28 @@ class Config:
     RESET_TOKEN_IN_RESPONSE = os.getenv(
         "RESET_TOKEN_IN_RESPONSE", "false"
     ).lower() == "true"
+
+    # --- Transactional email -------------------------------------------------
+    # SMTP is used when MAIL_SERVER is set. Tests use the console/suppressed
+    # transport, so no production credentials are needed to run the suite.
+    MAIL_SERVER = os.getenv("MAIL_SERVER", "").strip()
+    MAIL_PORT = int(os.getenv("MAIL_PORT", "587"))
+    MAIL_USERNAME = os.getenv("MAIL_USERNAME", "")
+    MAIL_PASSWORD = os.getenv("MAIL_PASSWORD", "")
+    MAIL_USE_TLS = os.getenv("MAIL_USE_TLS", "true").lower() == "true"
+    MAIL_USE_SSL = os.getenv("MAIL_USE_SSL", "false").lower() == "true"
+    MAIL_FROM = os.getenv("MAIL_FROM", "EcoTrack <no-reply@ecotrack.local>")
+    MAIL_SUPPRESS_SEND = os.getenv("MAIL_SUPPRESS_SEND", "false").lower() == "true"
+    MAIL_TIMEOUT = int(os.getenv("MAIL_TIMEOUT", "10"))
+    # Base URL used in password-reset links.
+    APP_BASE_URL = os.getenv("APP_BASE_URL", "http://localhost:3000").rstrip("/")
+
+    # Consent text versioning. Bumping this forces every user to re-accept.
+    POLICY_VERSION = os.getenv("POLICY_VERSION", "2026-10-21")
+
+    # Structured request logging. Never log query strings or bodies: they can
+    # contain tokens or personal data.
+    LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
 
     # Hourly background job that materializes reminder notifications for every
     # user (so the inbox is populated even if the client never polls).

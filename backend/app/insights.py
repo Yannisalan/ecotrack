@@ -5,16 +5,18 @@ activities into a short narrative: score/trend, biggest category, weekday
 pattern, projected footprint, and ranked highlights/watchouts. No AI model is
 involved; every number comes from ``Activity`` rows.
 """
-from datetime import date, timedelta
+from datetime import date
 
 from flask import Blueprint, jsonify, request
 from flask_jwt_extended import jwt_required, get_jwt_identity
 
 from .engagement import _logged_days, streak_from_days
 from .factors import FACTORS
+from .timeutil import today_for_user
 from .stats import (
     PERIOD_DAYS,
-    _collect,
+    _collect_windows,
+    _compare_windows,
     _eco_score,
     _explanation,
     _recommendations,
@@ -169,16 +171,12 @@ def insights():
         return jsonify(error="period must be 'week' or 'month'"), 400
 
     span = PERIOD_DAYS[period]
-    today = date.today()
-    cur_end = today
-    cur_start = cur_end - timedelta(days=span - 1)
-    prev_end = cur_start - timedelta(days=1)
-    prev_start = prev_end - timedelta(days=span - 1)
-
-    by_category, daily, total, active_days = _collect(uid, cur_start, cur_end)
-    prev_by_category, _, prev_total, prev_active = _collect(
-        uid, prev_start, prev_end
-    )
+    today = today_for_user(uid)
+    windows = _compare_windows(period, today)
+    (cur_start, cur_end), (prev_start, prev_end) = windows
+    current_window, previous_window = _collect_windows(uid, windows)
+    by_category, daily, total, active_days = current_window
+    prev_by_category, _, prev_total, prev_active = previous_window
 
     score = _eco_score(total, active_days)
     previous_score = _eco_score(prev_total, prev_active)
@@ -207,7 +205,7 @@ def insights():
 
     streak = {"current": 0, "longest": 0}
     days = _logged_days(uid)
-    current_streak, longest_streak = streak_from_days(days)
+    current_streak, longest_streak = streak_from_days(days, today=today)
     streak = {"current": current_streak, "longest": longest_streak}
 
     water_avg = (

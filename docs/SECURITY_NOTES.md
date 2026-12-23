@@ -1,4 +1,4 @@
-# Security notes
+﻿# Security notes
 
 Deployment-facing notes for EcoTrack. The API's own headers are set in
 `backend/app/__init__.py`; this file covers what the **hosting layer** must do.
@@ -13,39 +13,45 @@ default-src 'none'; frame-ancestors 'none'; base-uri 'none'
 
 That is safe because the API never returns a document. It does **not** protect
 the Flutter web app itself, which is served as a real HTML document by the
-hosting layer (Vercel, in `frontend/web/vercel.json`). The app's CSP must be
+hosting layer (Vercel, in `frontend/vercel.json`). The app's CSP must be
 set there.
 
 ### Recommended policy
-### Recommended policy (rollout: Report-Only first)
+The policy is **enforced** in `frontend/vercel.json`. Verify every screen in a
+production smoke test after changing it; keep a rollback to
+`Content-Security-Policy-Report-Only` ready if a Flutter release needs it.
 
 Build the web app with `flutter build web --no-web-resources-cdn` so CanvasKit
 is served from your own origin. Flutter may still fetch fallback fonts from
 `fonts.gstatic.com`; the policy below allows that, so check the browser console
-in Report-Only mode and remove it if nothing is blocked without it.
+and remove it if nothing is blocked without it.
 
 ```
 default-src 'self';
-script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval';
-style-src 'self' 'unsafe-inline';
+script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' blob:;
+style-src 'self' 'unsafe-inline' https://fonts.googleapis.com;
 img-src 'self' data: blob:;
 font-src 'self' data: https://fonts.gstatic.com;
-connect-src 'self' https://fonts.gstatic.com;
+connect-src 'self' https://ecotrack-6ps8.onrender.com https://fonts.googleapis.com https://fonts.gstatic.com;
 worker-src 'self' blob:;
 manifest-src 'self';
 frame-ancestors 'none';
 base-uri 'self';
-object-src 'none'
+object-src 'none';
+form-action 'self'
 ```
 
-`'unsafe-eval'` is left out on purpose. If the release build fails to load,
-add it back, and note that in this file.
+`'unsafe-eval'` is left out of the production policy on purpose. If the release
+build fails to load, add it back, and note that in this file.
 
-Rollout steps:
-1. Deploy with the header key `Content-Security-Policy-Report-Only`.
-2. Load every screen and check the browser console for violations.
-3. Fix or allow only what is genuinely needed.
-4. Switch the key to `Content-Security-Policy`.
+Verification after changing the policy:
+
+1. Build the release web app and load every screen in a browser.
+2. Check the browser console for CSP violations.
+3. Fix or allow only what is genuinely needed, then rebuild.
+4. If a Flutter release needs a temporary reprieve, switch the header key to
+   `Content-Security-Policy-Report-Only`, and restore the enforcing header as
+   soon as the violation is fixed.
 
 ### Why `'wasm-unsafe-eval'` is required
 
@@ -58,13 +64,13 @@ WASM compilation. Without it the app shows a blank page.
 in debug builds. They weaken the policy, so:
 
 - Use the policy above as a **baseline**, then tighten it.
-- Test the deployed build in a browser console before enforcing a stricter
-  variant, and roll it out behind `Content-Security-Policy-Report-Only` first.
+- Test the deployed build in a browser console before shipping a stricter
+  variant; the header in `frontend/vercel.json` is enforcing, not Report-Only.
 - A stricter long-term target is to move Flutter to a build without
   `'unsafe-eval'` and to serve the bootstrap script from a hash-based
   allowlist.
 
-### Vercel example (`frontend/web/vercel.json`)
+### Vercel example (`frontend/vercel.json`)
 
 ```json
 {
@@ -72,11 +78,12 @@ in debug builds. They weaken the policy, so:
     {
       "source": "/(.*)",
       "headers": [
-        { "key": "Content-Security-Policy", "value": "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; worker-src 'self' blob:; frame-ancestors 'none'; base-uri 'self'; object-src 'none'" },
+        { "key": "Content-Security-Policy", "value": "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' blob:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; img-src 'self' data: blob:; font-src 'self' data: https://fonts.gstatic.com; connect-src 'self' https://ecotrack-6ps8.onrender.com https://fonts.googleapis.com https://fonts.gstatic.com; worker-src 'self' blob:; manifest-src 'self'; frame-ancestors 'none'; base-uri 'self'; object-src 'none'; form-action 'self'" },
         { "key": "X-Content-Type-Options", "value": "nosniff" },
         { "key": "Referrer-Policy", "value": "strict-origin-when-cross-origin" },
         { "key": "X-Frame-Options", "value": "DENY" },
-        { "key": "Strict-Transport-Security", "value": "max-age=31536000; includeSubDomains" }
+        { "key": "Strict-Transport-Security", "value": "max-age=31536000; includeSubDomains" },
+        { "key": "Permissions-Policy", "value": "camera=(), microphone=(), geolocation=(), payment=(), usb=()" }
       ]
     }
   ]
@@ -105,7 +112,7 @@ proxies sit in front of it. `PROXY_FIX_HOPS` is that number.
 | --- | --- |
 | Local `python run.py` | `0` |
 | Render directly (one load balancer) | `1` |
-| Vercel rewrite → Render | `1` or `2`: **verify, do not assume** |
+| Vercel rewrite â†’ Render | `1` or `2`: **verify, do not assume** |
 
 ### How to verify after deploying
 
@@ -158,7 +165,7 @@ driver package to `backend/requirements.txt`.
 are refused, and an unset value means no cross-origin request is allowed.
 
 The recommended deployment serves the web app and the API from one origin
-(the Vercel `/api/:path*` rewrite in `frontend/web/vercel.json`), so CORS is
+(the Vercel `/api/:path*` rewrite in `frontend/vercel.json`), so CORS is
 not needed at all and `CORS_ORIGINS` can stay empty. This is also what keeps
 the refresh cookie first-party, so `SameSite=Lax` applies and the cookie is
 never sent on a cross-site request.

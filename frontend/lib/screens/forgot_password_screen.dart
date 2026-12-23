@@ -5,13 +5,16 @@ import '../theme/app_theme.dart';
 import '../widgets/eco_widgets.dart';
 
 /// Two-step password reset:
-/// 1. request a reset token for an email,
-/// 2. set a new password with that token.
+/// 1. request a reset link for an email,
+/// 2. set a new password with the code from that email.
 ///
-/// When the backend has no email delivery configured (debug/demo), it echoes
-/// the token in the response and we pre-fill it for convenience.
+/// The backend never echoes reset tokens unless an explicit demo flag is on;
+/// production delivery is by email. A `/reset-password?token=...` link opens
+/// this screen with the code already filled in.
 class ForgotPasswordScreen extends StatefulWidget {
-  const ForgotPasswordScreen({super.key});
+  const ForgotPasswordScreen({super.key, this.initialToken});
+
+  final String? initialToken;
 
   @override
   State<ForgotPasswordScreen> createState() => _ForgotPasswordScreenState();
@@ -31,6 +34,16 @@ class _ForgotPasswordScreenState extends State<ForgotPasswordScreen> {
   String? _requestError;
   String? _resetError;
   String? _done;
+
+  @override
+  void initState() {
+    super.initState();
+    final token = widget.initialToken?.trim();
+    if (token != null && token.isNotEmpty) {
+      _token.text = token;
+      _sent = true;
+    }
+  }
 
   @override
   void dispose() {
@@ -95,8 +108,8 @@ class _ForgotPasswordScreenState extends State<ForgotPasswordScreen> {
               children: [
                 Text(
                   _sent
-                      ? 'Enter the reset token and choose a new password.'
-                      : 'Enter your email and we will start a password reset.',
+                      ? 'Enter the reset code from your email and choose a new password.'
+                      : 'Enter your email. If an account exists, we will send a reset link and code.',
                   style: Theme.of(context).textTheme.bodyMedium,
                 ),
                 const SizedBox(height: 20),
@@ -140,7 +153,7 @@ class _ForgotPasswordScreenState extends State<ForgotPasswordScreen> {
                               width: 20,
                               child: CircularProgressIndicator(strokeWidth: 2),
                             )
-                          : const Text('Send reset token'),
+                          : const Text('Send reset link'),
                     ),
                   )
                 else
@@ -152,13 +165,13 @@ class _ForgotPasswordScreenState extends State<ForgotPasswordScreen> {
                         TextFormField(
                           controller: _token,
                           decoration: const InputDecoration(
-                            labelText: 'Reset token',
+                            labelText: 'Reset code',
                             prefixIcon: Icon(Icons.key_outlined),
                             border: OutlineInputBorder(),
                           ),
                           validator: (v) =>
                               (v == null || v.trim().isEmpty)
-                              ? 'Paste your reset token'
+                              ? 'Paste the reset code from your email'
                               : null,
                         ),
                         const SizedBox(height: 16),

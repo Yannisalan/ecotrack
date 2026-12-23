@@ -14,12 +14,32 @@ class ApiException implements ApiError {
 
   /// True for transport failures (offline / timeout) that have no HTTP status.
   final bool isNetworkError;
-  ApiException(this.message, [this.statusCode, this.isNetworkError = false]);
+
+  /// Stable machine-readable code from the backend (e.g. `consent_required`).
+  final String? code;
+
+  ApiException(
+    this.message, [
+    this.statusCode,
+    this.isNetworkError = false,
+    this.code,
+  ]);
 
   bool get isUnauthorized => statusCode == 401;
+  bool get isConsentRequired => code == 'consent_required';
 
   @override
   String toString() => message;
+}
+
+/// Runs a delete, treating 404 as success: the record is already gone, which is
+/// what the caller wanted.
+Future<void> deleteIfPresent(Future<void> Function() delete) async {
+  try {
+    await delete();
+  } on ApiException catch (e) {
+    if (e.statusCode != 404) rethrow;
+  }
 }
 
 /// Outcome of a token-refresh attempt. [networkError] must NOT destroy the
@@ -47,6 +67,17 @@ class ApiService {
   /// opposed to a transient network failure.
   void Function()? onUnauthorized;
 
+  /// Called when the backend rejects a request because the current policy has
+  /// not been accepted yet. The UI must show the consent gate again.
+  void Function()? onConsentRequired;
+
+  /// Latest consent state returned by login/register/me.
+  bool? lastConsentAccepted;
+
+  /// The signed-in user, used to keep offline entries with their owner.
+  int? userId;
+  String? lastPolicyVersion;
+
   ApiService({http.Client? client, SessionStore? store})
       : _client = client ?? http.Client() {
     _useCookieRefresh = kIsWeb && _isSameOriginWeb();
@@ -72,6 +103,16 @@ class ApiService {
   Map<String, String> get _platformHeaders =>
       _useCookieRefresh ? const {'X-Client-Platform': 'web'} : const {};
 
+  void _captureAccount(Map<String, dynamic> data) {
+    final user = data['user'];
+    if (user is Map) userId = (user['id'] as num?)?.toInt();
+    final consent = data['consent'];
+    if (consent is Map) {
+      lastConsentAccepted = consent['accepted'] == true;
+      lastPolicyVersion = consent['policy_version'] as String?;
+    }
+  }
+
   // ---- Session --------------------------------------------------------------
 
   Future<void> loadSession() async {
@@ -88,6 +129,7 @@ class ApiService {
   Future<void> clearSession() async {
     _accessToken = null;
     _refreshToken = null;
+    userId = null;
     await _store.clear();
   }
 
@@ -138,13 +180,21 @@ class ApiService {
     } catch (_) {}
     final serverMessage =
         (decoded is Map && decoded['error'] is String) ? decoded['error'] as String : null;
+    final code = (decoded is Map && decoded['code'] is String)
+        ? decoded['code'] as String
+        : null;
     logTechnicalError(
       'HTTP ${res.statusCode}',
       'serverMessage=$serverMessage body=${res.body}',
     );
+    if (res.statusCode == 403 && code == 'consent_required') {
+      onConsentRequired?.call();
+    }
     throw ApiException(
       ErrorMessages.forStatus(res.statusCode, serverMessage: serverMessage),
       res.statusCode,
+      false,
+      code,
     );
   }
 
@@ -355,6 +405,7 @@ class ApiService {
       data['access_token'] as String,
       data['refresh_token'] as String?,
     );
+    _captureAccount(data);
     return data['user'] as Map<String, dynamic>;
   }
 
@@ -370,11 +421,13 @@ class ApiService {
       data['access_token'] as String,
       data['refresh_token'] as String?,
     );
+    _captureAccount(data);
     return data['user'] as Map<String, dynamic>;
   }
 
   Future<Map<String, dynamic>> me() async {
     final data = await request('GET', '/api/auth/me');
+    _captureAccount(data);
     return data['user'] as Map<String, dynamic>;
   }
 
@@ -383,18 +436,18 @@ class ApiService {
   Future<void> logout() async {
     try {
       if (_useCookieRefresh) {
+        // `auth: true` sends the access token too, so the server can revoke
+        // both jtis instead of only the refresh token.
         await _perform(
           'POST',
           '/api/auth/logout',
-          auth: false,
           headers: const {'X-Client-Platform': 'web'},
         );
-      } else if (_refreshToken != null) {
+      } else if (_refreshToken != null || _accessToken != null) {
         await _perform(
           'POST',
           '/api/auth/logout',
-          auth: false,
-          body: {'refresh_token': _refreshToken},
+          body: {'refresh_token': ?_refreshToken},
         );
       }
     } catch (_) {
@@ -403,8 +456,35 @@ class ApiService {
     await clearSession();
   }
 
-  Future<void> deleteAccount() async {
-    await request('DELETE', '/api/auth/account');
+  Future<void> deleteAccount(String password) async {
+    await request(
+      'DELETE',
+      '/api/auth/account',
+      body: {'password': password},
+    );
+  }
+
+  /// Records affirmative consent for the current policy version.
+  Future<void> acceptConsent(String policyVersion) async {
+    final data = await request(
+      'POST',
+      '/api/auth/consent',
+      body: {'accepted': true, 'policy_version': policyVersion},
+    );
+    lastConsentAccepted = data['accepted'] == true;
+    lastPolicyVersion = data['policy_version'] as String? ?? policyVersion;
+  }
+
+  Future<Map<String, dynamic>> getConsent() => request('GET', '/api/auth/consent');
+
+  /// Persists the IANA timezone used for user-local calendar dates.
+  Future<Map<String, dynamic>> updateTimezone(String timezoneName) async {
+    final data = await request(
+      'PATCH',
+      '/api/auth/timezone',
+      body: {'timezone': timezoneName},
+    );
+    return data['user'] as Map<String, dynamic>;
   }
 
   /// Starts a password reset. Returns the reset token when the backend is in

@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
+import '../providers/achievements_provider.dart';
 import '../providers/auth_provider.dart';
 import '../providers/dashboard_provider.dart';
 import '../providers/settings_provider.dart';
@@ -9,7 +10,6 @@ import '../services/activity_api.dart';
 import '../services/api_service.dart';
 import '../services/error_messages.dart';
 import '../services/reports_api.dart';
-import '../services/stats_api.dart';
 import '../theme/app_theme.dart';
 import '../widgets/app_header.dart';
 import '../widgets/eco_meta.dart';
@@ -25,42 +25,12 @@ class ProfileScreen extends StatefulWidget {
 }
 
 class _ProfileScreenState extends State<ProfileScreen> {
-  int _streak = 0;
-  int _activityCount = 0;
   double _commuteKm = 18;
   String _diet = 'low_meat';
   String _energy = 'heat_pump';
   bool _exporting = false;
   bool _reporting = false;
   bool _deleting = false;
-
-  @override
-  void initState() {
-    super.initState();
-    WidgetsBinding.instance.addPostFrameCallback((_) => _loadStats());
-  }
-
-  Future<void> _loadStats() async {
-    final api = context.read<ApiService>();
-    try {
-      final streak = await api.getStreak();
-      if (mounted) {
-        setState(
-          () => _streak = (streak['current_streak'] as num?)?.toInt() ?? 0,
-        );
-      }
-    } on ApiException {
-      // Non-critical; leave at 0.
-    }
-    try {
-      final data = await api.listActivities(limit: 1, offset: 0);
-      if (mounted) {
-        setState(() => _activityCount = (data['total'] as num?)?.toInt() ?? 0);
-      }
-    } on ApiException {
-      // Non-critical; leave at 0.
-    }
-  }
 
   double get _annualBaselineKg =>
       _commuteKm * 250 * 0.16 +
@@ -76,12 +46,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
   Future<void> _export({required bool asJson}) async {
     setState(() => _exporting = true);
     try {
-      final data = await context.read<ApiService>().listActivities(
-        limit: 1000,
-        offset: 0,
-      );
-      final activities = (data['activities'] as List)
-          .cast<Map<String, dynamic>>();
+      final activities = await context.read<ApiService>().listAllActivities();
       final text = asJson
           ? const JsonEncoder.withIndent('  ').convert(activities)
           : _toCsv(activities);
@@ -137,38 +102,37 @@ class _ProfileScreenState extends State<ProfileScreen> {
   }
 
   Future<void> _confirmDelete() async {
-    final confirmed = await showDialog<bool>(
+    // The backend requires the current password: a stolen access token alone
+    // must not be able to destroy the account.
+    final password = await showDialog<String>(
       context: context,
-      builder: (dialogContext) => AlertDialog(
-        title: const Text('Delete account?'),
-        content: const Text(
-          'This permanently removes your account, activities and goals. '
-          'This action cannot be undone.',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(dialogContext).pop(false),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            style: FilledButton.styleFrom(
-              backgroundColor: context.eco.danger,
-            ),
-            onPressed: () => Navigator.of(dialogContext).pop(true),
-            child: const Text('Delete everything'),
-          ),
-        ],
-      ),
+      builder: (_) => const _DeleteAccountDialog(),
     );
-    if (confirmed != true || !mounted) return;
+    if (password == null || !mounted) return;
 
     setState(() => _deleting = true);
-    final error = await context.read<AuthProvider>().deleteAccount();
+    final error = await context.read<AuthProvider>().deleteAccount(password);
     if (!mounted) return;
     if (error != null) {
       setState(() => _deleting = false);
       ecoSnack(context, error, error: true);
     }
+  }
+
+  Future<void> _showTimezone() async {
+    final auth = context.read<AuthProvider>();
+    final selected = await showDialog<String>(
+      context: context,
+      builder: (_) => _TimezoneDialog(current: auth.timezoneName),
+    );
+    if (selected == null || !mounted) return;
+    final error = await auth.updateTimezone(selected);
+    if (!mounted) return;
+    ecoSnack(
+      context,
+      error ?? 'Timezone set to $selected.',
+      error: error != null,
+    );
   }
 
   Future<void> _showChangePassword() async {
@@ -184,7 +148,13 @@ class _ProfileScreenState extends State<ProfileScreen> {
   Widget build(BuildContext context) {
     final auth = context.watch<AuthProvider>();
     final settings = context.watch<SettingsProvider>();
-    final score = context.watch<DashboardProvider>().score;
+    final score = context.select<DashboardProvider, Map<String, dynamic>?>(
+      (d) => d.score,
+    );
+    final (streak, activityCount) = context
+        .select<AchievementsProvider, (int, int)>(
+          (a) => (a.currentStreak, a.activityCount),
+        );
     final theme = Theme.of(context);
     final name = auth.userName.isNotEmpty ? auth.userName : 'User';
     final grade = score?['grade'] as String?;
@@ -258,7 +228,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
                           color: context.eco.warning,
                         ),
                         Text(
-                          ' $_streak day streak · $_activityCount logged',
+                          ' $streak day streak · $activityCount logged',
                           style: theme.textTheme.labelSmall?.copyWith(
                             color: context.muted,
                           ),
@@ -467,6 +437,29 @@ class _ProfileScreenState extends State<ProfileScreen> {
                 ),
                 trailing: const Icon(Icons.chevron_right),
                 onTap: () => showThemeModeSheet(context, settings),
+              ),
+              const Divider(height: 18),
+              ListTile(
+                contentPadding: EdgeInsets.zero,
+                leading: Icon(
+                  Icons.public_outlined,
+                  color: context.eco.primary,
+                ),
+                title: Text(
+                  'Timezone',
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+                subtitle: Text(
+                  auth.timezoneName ?? 'Server local time (not set)',
+                  style: theme.textTheme.labelSmall?.copyWith(
+                    color: context.muted,
+                    fontSize: 10.5,
+                  ),
+                ),
+                trailing: const Icon(Icons.chevron_right),
+                onTap: _showTimezone,
               ),
             ],
           ),
@@ -835,6 +828,160 @@ class _ChangePasswordDialogState extends State<_ChangePasswordDialog> {
                   child: CircularProgressIndicator(strokeWidth: 2),
                 )
               : const Text('Change'),
+        ),
+      ],
+    );
+  }
+}
+
+class _DeleteAccountDialog extends StatefulWidget {
+  const _DeleteAccountDialog();
+
+  @override
+  State<_DeleteAccountDialog> createState() => _DeleteAccountDialogState();
+}
+
+class _DeleteAccountDialogState extends State<_DeleteAccountDialog> {
+  final _password = TextEditingController();
+  bool _obscure = true;
+  String? _error;
+
+  @override
+  void dispose() {
+    _password.dispose();
+    super.dispose();
+  }
+
+  void _confirm() {
+    if (_password.text.isEmpty) {
+      setState(() => _error = 'Enter your current password.');
+      return;
+    }
+    Navigator.of(context).pop(_password.text);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final danger = Theme.of(context).colorScheme.error;
+    return AlertDialog(
+      title: const Text('Delete account?'),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Text(
+            'This permanently removes your account, activities and goals. '
+            'This action cannot be undone.',
+          ),
+          const SizedBox(height: 16),
+          TextField(
+            controller: _password,
+            obscureText: _obscure,
+            autofillHints: const [AutofillHints.password],
+            onSubmitted: (_) => _confirm(),
+            decoration: InputDecoration(
+              labelText: 'Current password',
+              border: const OutlineInputBorder(),
+              suffixIcon: IconButton(
+                icon: Icon(
+                  _obscure
+                      ? Icons.visibility_outlined
+                      : Icons.visibility_off_outlined,
+                ),
+                onPressed: () => setState(() => _obscure = !_obscure),
+              ),
+            ),
+          ),
+          if (_error != null) ...[
+            const SizedBox(height: 8),
+            Text(_error!, style: TextStyle(color: danger)),
+          ],
+          const SizedBox(height: 8),
+          Text(
+            'We ask for your password so a stolen session cannot delete your data.',
+            style: Theme.of(context).textTheme.labelSmall,
+          ),
+        ],
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(
+          style: FilledButton.styleFrom(backgroundColor: danger),
+          onPressed: _confirm,
+          child: const Text('Delete everything'),
+        ),
+      ],
+    );
+  }
+}
+
+class _TimezoneDialog extends StatelessWidget {
+  const _TimezoneDialog({required this.current});
+
+  final String? current;
+
+  static const _zones = <String>[
+    'UTC',
+    'Africa/Lagos',
+    'Africa/Nairobi',
+    'Africa/Johannesburg',
+    'America/New_York',
+    'America/Chicago',
+    'America/Denver',
+    'America/Los_Angeles',
+    'America/Sao_Paulo',
+    'Asia/Dubai',
+    'Asia/Kolkata',
+    'Asia/Shanghai',
+    'Asia/Singapore',
+    'Asia/Tokyo',
+    'Australia/Sydney',
+    'Europe/London',
+    'Europe/Paris',
+    'Europe/Berlin',
+    'Europe/Madrid',
+    'Europe/Rome',
+    'Europe/Amsterdam',
+    'Europe/Stockholm',
+    'Europe/Warsaw',
+    'Europe/Istanbul',
+    'Pacific/Auckland',
+  ];
+
+  @override
+  Widget build(BuildContext context) {
+    final zones = <String>[
+      if (current != null && current!.isNotEmpty && !_zones.contains(current))
+        current!,
+      ..._zones,
+    ];
+    return AlertDialog(
+      title: const Text('Timezone'),
+      content: SizedBox(
+        width: double.maxFinite,
+        height: 360,
+        child: ListView.builder(
+          itemCount: zones.length,
+          itemBuilder: (context, index) {
+            final zone = zones[index];
+            return ListTile(
+              dense: true,
+              title: Text(zone),
+              trailing: zone == current
+                  ? const Icon(Icons.check, size: 18)
+                  : null,
+              onTap: () => Navigator.of(context).pop(zone),
+            );
+          },
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('Cancel'),
         ),
       ],
     );

@@ -5,28 +5,31 @@ happens when the notifications endpoint is read, so it works with no background
 worker or push provider. Each event carries a ``dedupe_key``; the unique
 constraint on (user_id, dedupe_key) keeps repeated polling idempotent.
 """
-from datetime import date, datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone
 import logging
 
-from sqlalchemy import func
 
 from . import challenge_engine as ce
 from . import engagement
 from .extensions import db
 from .models import (
     Achievement,
-    Activity,
     Challenge,
     ChallengePeriod,
     Notification,
     NotificationPreference,
     UserAchievement,
 )
-from .stats import PERIOD_DAYS, _collect
+from .snapshot import load_snapshot, load_snapshots
+from .stats import _compare_windows
+from .timeutil import local_now, local_now_for_user
 
 log = logging.getLogger(__name__)
 
 _TRANSIENT_CODES = ("streak_at_risk", "log_today", "daily_reminder")
+
+# Users handled per bulk read by the hourly job.
+_MATERIALIZE_CHUNK = 100
 
 
 def get_preferences(uid):
@@ -84,60 +87,55 @@ def serialize(notification):
     }
 
 
-def _add(uid, *, code, type_, severity, title, body, dedupe_key):
-    exists = Notification.query.filter_by(
-        user_id=uid, dedupe_key=dedupe_key
-    ).first()
-    if exists is not None:
-        return False
-    db.session.add(
-        Notification(
-            user_id=uid,
-            code=code,
-            type=type_,
-            severity=severity,
-            title=title,
-            body=body,
-            dedupe_key=dedupe_key,
-        )
+def _event(*, code, type_, severity, title, body, dedupe_key):
+    return {
+        "code": code,
+        "type": type_,
+        "severity": severity,
+        "title": title,
+        "body": body,
+        "dedupe_key": dedupe_key,
+    }
+
+
+def _store(uid, events):
+    """Insert the events this user does not have yet.
+
+    One query finds every known ``dedupe_key`` and one statement inserts the
+    remainder, however many events there are.
+    """
+    if not events:
+        return
+    by_key = {event["dedupe_key"]: event for event in events}
+    known = db.session.query(Notification.dedupe_key).filter(
+        Notification.user_id == uid, Notification.dedupe_key.in_(list(by_key))
     )
-    return True
+    for (key,) in known:
+        del by_key[key]
+    db.session.add_all(
+        Notification(user_id=uid, **event) for event in by_key.values()
+    )
 
 
 def _resolve_stale(uid, has_activities, logged_today):
     """Remove nudges that no longer apply (they would be misleading)."""
+    codes = []
     if has_activities:
-        Notification.query.filter_by(user_id=uid, code="onboarding").delete(
-            synchronize_session=False
-        )
+        codes.append("onboarding")
     if logged_today:
+        codes.extend(_TRANSIENT_CODES)
+    if codes:
         Notification.query.filter(
-            Notification.user_id == uid,
-            Notification.code.in_(_TRANSIENT_CODES),
+            Notification.user_id == uid, Notification.code.in_(codes)
         ).delete(synchronize_session=False)
 
 
-def _trend(uid, today):
-    span = PERIOD_DAYS["week"]
-    cur_end = today
-    cur_start = cur_end - timedelta(days=span - 1)
-    prev_end = cur_start - timedelta(days=1)
-    prev_start = prev_end - timedelta(days=span - 1)
-    _, _, cur_total, cur_active = _collect(uid, cur_start, cur_end)
-    _, _, prev_total, _ = _collect(uid, prev_start, prev_end)
-    return cur_start, cur_total, cur_active, prev_total
-
-
-def _weekly_summary(uid, today):
-    span = PERIOD_DAYS["week"]
-    cur_start = today - timedelta(days=span - 1)
-    prev_end = cur_start - timedelta(days=1)
-    prev_start = prev_end - timedelta(days=span - 1)
-    _, _, total, active_days = _collect(uid, prev_start, prev_end)
+def _weekly_summary(snapshot, today):
+    _, previous = _compare_windows("week", today)
+    total = snapshot.co2(*previous)
+    active_days = snapshot.active_days(*previous)
     iso = today.isocalendar()
-    key = f"weekly_summary:{iso[0]}-W{iso[1]:02d}"
-    _add(
-        uid,
+    return _event(
         code="weekly_summary",
         type_="summary",
         severity="info",
@@ -147,7 +145,7 @@ def _weekly_summary(uid, today):
             f"{'day' if active_days == 1 else 'days'} with "
             f"{round(total, 1)} kg CO2. Open Analytics for the full breakdown."
         ),
-        dedupe_key=key,
+        dedupe_key=f"weekly_summary:{iso[0]}-W{iso[1]:02d}",
     )
 
 
@@ -161,19 +159,20 @@ def _achievement_alerts(uid, today):
         .limit(20)
         .all()
     )
+    events = []
     for unlocked, achievement in rows:
         unlocked_on = unlocked.unlocked_at.date() if unlocked.unlocked_at else today
         if unlocked_on < cutoff:
             continue
-        _add(
-            uid,
+        events.append(_event(
             code=f"achievement_{achievement.code}",
             type_="achievement",
             severity="success",
             title=f"Badge unlocked: {achievement.name}",
             body=achievement.description or "A new achievement is yours.",
             dedupe_key=f"achievement:{achievement.code}",
-        )
+        ))
+    return events
 
 
 def _challenge_completions(uid, today):
@@ -189,21 +188,22 @@ def _challenge_completions(uid, today):
         .limit(10)
         .all()
     )
+    events = []
     for period, challenge in rows:
         completed_on = (
             period.completed_at.date() if period.completed_at else today
         )
         if completed_on < cutoff:
             continue
-        _add(
-            uid,
+        events.append(_event(
             code=f"challenge_done_{challenge.code}",
             type_="challenge",
             severity="success",
             title=f"Challenge complete: {challenge.title}",
             body=f"You earned {challenge.reward_points} Eco Points.",
             dedupe_key=f"challenge_done:{challenge.code}:{period.period_key}",
-        )
+        ))
+    return events
 
 
 def materialize(uid):
@@ -217,12 +217,12 @@ def materialize(uid):
     return _list(uid)
 
 
-def generate_for_user(uid):
+def generate_for_user(uid, snapshot=None, now=None):
     """Generate any notifications that currently apply (used on login and after
     a mutation). Never raises: notification generation must not break the
     request that triggered it."""
     try:
-        _generate(uid)
+        _generate(uid, snapshot, now)
     except Exception:
         db.session.rollback()
         log.exception("notification generation failed for user %s", uid)
@@ -233,79 +233,79 @@ def list_for_user(uid):
     return _list(uid)
 
 
-def _generate(uid):
+def _generate(uid, snapshot=None, now=None):
+    """Create the notifications that apply right now.
+
+    ``snapshot`` and ``now`` (the user's local time) are loaded when the
+    caller does not already have them.
+    """
+    now = now or local_now_for_user(uid)
+    today = now.date()
+    # Before the lock: creating missing preferences commits.
     prefs = get_preferences(uid)
-    today = date.today()
-    now = datetime.now()
+    ce.lock_progress(uid)
+    snapshot = snapshot or load_snapshot(uid)
 
-    metrics = engagement.metrics(uid)
-    logged_today = (
-        db.session.query(func.count(Activity.id))
-        .filter(Activity.user_id == uid, Activity.date == today)
-        .scalar()
-        or 0
-    )
-    _resolve_stale(uid, metrics["activities"] > 0, logged_today > 0)
+    has_activities = bool(snapshot.days)
+    logged_today = today in snapshot.days
+    _resolve_stale(uid, has_activities, logged_today)
 
-    if metrics["activities"] == 0:
-        _add(
-            uid,
+    if not has_activities:
+        _store(uid, [_event(
             code="onboarding",
             type_="onboarding",
             severity="info",
             title="Welcome to EcoTrack",
             body="Log your first activity to start tracking your footprint.",
             dedupe_key="onboarding",
-        )
+        )])
         db.session.commit()
         return
 
+    events = []
     if not logged_today:
         if prefs.streak_reminders:
-            if metrics["streak"] > 0:
-                _add(
-                    uid,
+            streak, _ = engagement.streak_from_days(snapshot.days, today=today)
+            if streak > 0:
+                events.append(_event(
                     code="streak_at_risk",
                     type_="reminder",
                     severity="warning",
                     title="Your streak is at risk",
                     body=(
                         f"Log an activity today to keep your "
-                        f"{metrics['streak']}-day streak alive."
+                        f"{streak}-day streak alive."
                     ),
                     dedupe_key=f"streak_at_risk:{today.isoformat()}",
-                )
+                ))
             else:
-                _add(
-                    uid,
+                events.append(_event(
                     code="log_today",
                     type_="reminder",
                     severity="info",
                     title="Don't forget to log today",
                     body="A quick entry keeps your progress accurate.",
                     dedupe_key=f"log_today:{today.isoformat()}",
-                )
+                ))
         if prefs.daily_reminder and now.hour >= (prefs.reminder_hour or 0):
-            _add(
-                uid,
+            events.append(_event(
                 code="daily_reminder",
                 type_="reminder",
                 severity="info",
                 title="Daily check-in",
                 body="Take a minute to log today's travel, energy, water and waste.",
                 dedupe_key=f"daily_reminder:{today.isoformat()}",
-            )
+            ))
 
     if prefs.weekly_summary and today.weekday() == 0:
-        _weekly_summary(uid, today)
+        events.append(_weekly_summary(snapshot, today))
 
     if prefs.challenge_nudges:
-        for challenge in ce.summary(uid):
+        for challenge in ce.summary(uid, today, snapshot):
             if challenge["completed"]:
                 continue
             if challenge["target"] - challenge["progress"] == 1:
-                _add(
-                    uid,
+                events.append(_event(
                     code=f"challenge_{challenge['code']}",
                     type_="challenge",
                     severity="info",
@@ -318,15 +318,17 @@ def _generate(uid):
                         f"challenge_nearly:{challenge['code']}:"
                         f"{challenge['period_key']}"
                     ),
-                )
+                ))
 
     if prefs.trend_alerts:
-        cur_start, cur_total, cur_active, prev_total = _trend(uid, today)
-        if prev_total > 0 and cur_active > 0:
+        current, previous = _compare_windows("week", today)
+        cur_start = current[0]
+        cur_total = round(snapshot.co2(*current), 3)
+        prev_total = round(snapshot.co2(*previous), 3)
+        if prev_total > 0 and snapshot.active_days(*current) > 0:
             change = (cur_total - prev_total) / prev_total * 100
             if change <= -3:
-                _add(
-                    uid,
+                events.append(_event(
                     code="trend_down",
                     type_="insight",
                     severity="success",
@@ -336,10 +338,9 @@ def _generate(uid):
                         "previous week. Keep it up!"
                     ),
                     dedupe_key=f"trend_down:{cur_start.isoformat()}",
-                )
+                ))
             elif change >= 10:
-                _add(
-                    uid,
+                events.append(_event(
                     code="trend_up",
                     type_="insight",
                     severity="warning",
@@ -349,13 +350,14 @@ def _generate(uid):
                         "Check Analytics to see which category changed."
                     ),
                     dedupe_key=f"trend_up:{cur_start.isoformat()}",
-                )
+                ))
 
     if prefs.achievement_alerts:
-        _achievement_alerts(uid, today)
+        events += _achievement_alerts(uid, today)
     if prefs.challenge_nudges:
-        _challenge_completions(uid, today)
+        events += _challenge_completions(uid, today)
 
+    _store(uid, events)
     db.session.commit()
 
 
@@ -364,26 +366,29 @@ def _utcnow():
 
 
 def materialize_all(limit=None):
-    """Run ``materialize`` for every user (used by the hourly scheduler).
+    """Generate notifications for every user (used by the hourly scheduler).
 
     Commits are per-user, so one user's failure never blocks the rest.
     Returns the number of users processed successfully.
     """
     from .models import User
 
-    query = User.query.with_entities(User.id).order_by(User.id)
+    query = db.session.query(User.id, User.timezone).order_by(User.id)
     if limit:
         query = query.limit(limit)
-    user_ids = [row[0] for row in query.all()]
+    users = query.all()
 
     processed = 0
-    for uid in user_ids:
-        try:
-            materialize(uid)
-            processed += 1
-        except Exception:
-            db.session.rollback()
-            log.exception("materialize failed for user %s", uid)
+    for start in range(0, len(users), _MATERIALIZE_CHUNK):
+        chunk = users[start:start + _MATERIALIZE_CHUNK]
+        snapshots = load_snapshots([uid for uid, _ in chunk])
+        for uid, tz_name in chunk:
+            try:
+                _generate(uid, snapshots[uid], local_now(tz_name))
+                processed += 1
+            except Exception:
+                db.session.rollback()
+                log.exception("materialize failed for user %s", uid)
     return processed
 
 

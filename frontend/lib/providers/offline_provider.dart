@@ -1,10 +1,10 @@
-import 'package:flutter/foundation.dart';
 import '../services/api_service.dart';
 import '../services/offline.dart';
+import 'safe_notifier.dart';
 
 /// Exposes how many activities are waiting to sync and lets the user flush
 /// the offline queue. The queue itself is managed by [OfflineQueue].
-class OfflineProvider extends ChangeNotifier {
+class OfflineProvider extends SafeNotifier {
   final ApiService api;
   OfflineProvider(this.api);
 
@@ -12,7 +12,7 @@ class OfflineProvider extends ChangeNotifier {
   bool syncing = false;
 
   Future<void> refreshCount() async {
-    pending = (await OfflineQueue.load()).length;
+    pending = (await OfflineQueue.pendingFor(api.userId)).length;
     notifyListeners();
   }
 

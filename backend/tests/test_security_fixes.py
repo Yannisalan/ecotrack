@@ -24,7 +24,11 @@ class _HardenedConfig(Config):
 
 @pytest.fixture
 def hardened_app():
-    return create_app(_HardenedConfig)
+    from conftest import init_test_db
+
+    app = create_app(_HardenedConfig)
+    init_test_db(app)
+    return app
 
 
 def _register(client, email, name="User"):

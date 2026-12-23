@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../providers/goals_provider.dart';
 import '../providers/settings_provider.dart';
+import '../services/optimistic_list.dart';
 import '../theme/app_theme.dart';
 import '../widgets/eco_meta.dart';
 import '../widgets/eco_widgets.dart';
@@ -27,6 +28,14 @@ class GoalsScreen extends StatelessWidget {
     'activities' => 'Activity count',
     _ => ecoCategory(metric).label,
   };
+
+  /// The card is gone while the request runs, so a failure is reported from
+  /// the screen's own context.
+  Future<void> _delete(BuildContext context, Map<String, dynamic> goal) =>
+      showIfFailed(
+        context,
+        context.read<GoalsProvider>().remove((goal['id'] as num).toInt()),
+      );
 
   @override
   Widget build(BuildContext context) {
@@ -110,7 +119,7 @@ class GoalsScreen extends StatelessWidget {
           if (goals.loading && goals.goals.isEmpty)
             const Padding(
               padding: EdgeInsets.all(28),
-              child: HomeSkeleton(),
+              child: HomeSkeleton(embedded: true),
             )
           else if (goals.error != null && goals.goals.isEmpty)
             EcoCard(
@@ -174,7 +183,7 @@ class GoalsScreen extends StatelessWidget {
                   color: _metricColor(context, goal['metric'] as String?),
                   metricLabel: _metricLabel(goal['metric'] as String?),
                   settings: settings,
-                  goals: goals,
+                  onDelete: () => _delete(context, goal),
                 ),
               ),
             ),
@@ -220,12 +229,61 @@ class GoalsScreen extends StatelessWidget {
                           ],
                         ),
                       ),
-                      TextButton(
-                        onPressed: () => goals.setStatus(
-                          (goal['id'] as num).toInt(),
-                          'active',
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ],
+          if (goals.expired.isNotEmpty) ...[
+            const SizedBox(height: 14),
+            const Divider(),
+            const SizedBox(height: 10),
+            const SectionLabel(
+              label: 'Expired Windows',
+              icon: Icons.event_busy_outlined,
+            ),
+            ...goals.expired.map(
+              (goal) => Padding(
+                padding: const EdgeInsets.only(bottom: 8),
+                child: EcoCard(
+                  padding: const EdgeInsets.all(12),
+                  child: Row(
+                    children: [
+                      Icon(
+                        Icons.history_toggle_off,
+                        color: context.muted,
+                        size: 22,
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              goal['title'] as String? ?? '',
+                              style: theme.textTheme.bodyMedium?.copyWith(
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                            Text(
+                              'Window closed · target ${ecoFormatQty((goal['target_value'] as num?)?.toDouble())} ${goal['unit'] ?? ''}',
+                              style: theme.textTheme.labelSmall?.copyWith(
+                                color: context.muted,
+                              ),
+                            ),
+                          ],
                         ),
-                        child: const Text('Reopen'),
+                      ),
+                      IconButton(
+                        visualDensity: VisualDensity.compact,
+                        tooltip: 'Delete goal',
+                        onPressed: () => _delete(context, goal),
+                        icon: Icon(
+                          Icons.delete_outline,
+                          size: 18,
+                          color: context.muted,
+                        ),
                       ),
                     ],
                   ),
@@ -292,7 +350,7 @@ class _GoalCard extends StatelessWidget {
     required this.color,
     required this.metricLabel,
     required this.settings,
-    required this.goals,
+    required this.onDelete,
   });
 
   final Map<String, dynamic> goal;
@@ -300,7 +358,7 @@ class _GoalCard extends StatelessWidget {
   final Color color;
   final String metricLabel;
   final SettingsProvider settings;
-  final GoalsProvider goals;
+  final VoidCallback onDelete;
 
   @override
   Widget build(BuildContext context) {
@@ -308,8 +366,14 @@ class _GoalCard extends StatelessWidget {
     final unit = goal['unit'] as String?;
     final current = (goal['current_value'] as num?)?.toDouble() ?? 0;
     final target = (goal['target_value'] as num?)?.toDouble() ?? 0;
-    final progress = target > 0 ? (current / target) : 0.0;
-    final id = (goal['id'] as num).toInt();
+    // Progress and status are computed by the backend from logged activities.
+    final progress = ((goal['progress'] as num?)?.toDouble() ?? 0.0)
+        .clamp(0.0, 1.0);
+    final direction = goal['direction'] as String? ?? 'at_least';
+    final directionNote = direction == 'at_most'
+        ? 'Stay at or below the target'
+        : 'Reach the target';
+    final saving = OptimisticList.isTemporary(goal);
 
     return EcoCard(
       child: Column(
@@ -343,12 +407,7 @@ class _GoalCard extends StatelessWidget {
               IconButton(
                 visualDensity: VisualDensity.compact,
                 tooltip: 'Delete goal',
-                onPressed: () async {
-                  final error = await goals.remove(id);
-                  if (error != null && context.mounted) {
-                    ecoSnack(context, error, error: true);
-                  }
-                },
+                onPressed: saving ? null : onDelete,
                 icon: Icon(
                   Icons.delete_outline,
                   size: 18,
@@ -378,71 +437,29 @@ class _GoalCard extends StatelessWidget {
           ),
           const SizedBox(height: 8),
           EcoProgressBar(value: progress, color: color),
-          const SizedBox(height: 12),
+          const SizedBox(height: 10),
           Row(
             children: [
-              _StepButton(
-                label: '-1',
-                onTap: () => goals.adjust(id, -settings.toBackend(1, unit)),
+              Icon(
+                Icons.auto_graph,
+                size: 14,
+                color: context.muted,
               ),
               const SizedBox(width: 6),
-              _StepButton(
-                label: '+1',
-                onTap: () => goals.adjust(id, settings.toBackend(1, unit)),
-              ),
-              const SizedBox(width: 6),
-              _StepButton(
-                label: '+5',
-                onTap: () => goals.adjust(id, settings.toBackend(5, unit)),
-              ),
-              const Spacer(),
-              OutlinedButton.icon(
-                onPressed: () => goals.setStatus(id, 'completed'),
-                icon: const Icon(Icons.check_circle_outline, size: 15),
-                label: const Text('Complete'),
-                style: OutlinedButton.styleFrom(
-                  foregroundColor: context.eco.primary,
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 12,
-                    vertical: 6,
-                  ),
-                  textStyle: const TextStyle(
-                    fontSize: 11.5,
-                    fontWeight: FontWeight.w700,
+              Expanded(
+                child: Text(
+                  saving
+                      ? 'Saving…'
+                      : '$directionNote · updated from your activities',
+                  style: theme.textTheme.labelSmall?.copyWith(
+                    color: context.muted,
+                    fontSize: 10.5,
                   ),
                 ),
               ),
             ],
           ),
         ],
-      ),
-    );
-  }
-}
-
-class _StepButton extends StatelessWidget {
-  const _StepButton({required this.label, required this.onTap});
-
-  final String label;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    return InkWell(
-      borderRadius: BorderRadius.circular(10),
-      onTap: onTap,
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
-        decoration: BoxDecoration(
-          color: context.eco.surfaceElevated,
-          borderRadius: BorderRadius.circular(10),
-        ),
-        child: Text(
-          label,
-          style: Theme.of(context).textTheme.labelSmall?.copyWith(
-            fontWeight: FontWeight.w700,
-          ),
-        ),
       ),
     );
   }

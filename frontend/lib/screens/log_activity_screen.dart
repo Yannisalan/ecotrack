@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
+import '../providers/history_provider.dart';
 import '../services/activity_api.dart';
 import '../services/api_service.dart';
 import '../services/error_messages.dart';
@@ -42,6 +43,9 @@ String _iso(DateTime date) {
 }
 
 /// Log a new activity or edit an existing activity.
+///
+/// When editing, the screen returns the validated [ActivityDraft] and the
+/// caller saves it, so the user does not wait here for the network.
 class LogActivityScreen extends StatefulWidget {
   final Map<String, dynamic>? existing;
 
@@ -300,6 +304,19 @@ class _LogActivityScreenState extends State<LogActivityScreen> {
       return;
     }
 
+    if (_editing) {
+      setState(() => _saving = true); // blocks a second tap while closing
+      final ActivityDraft draft = (
+        category: category,
+        type: type,
+        quantity: quantity,
+        unit: _options?[category]?['unit'] as String?,
+        date: _iso(_date),
+      );
+      Navigator.of(context).pop(draft);
+      return;
+    }
+
     setState(() {
       _saving = true;
       _error = null;
@@ -308,32 +325,12 @@ class _LogActivityScreenState extends State<LogActivityScreen> {
     try {
       final api = context.read<ApiService>();
 
-      final Map<String, dynamic> activity;
-
-      if (_editing) {
-        final id = widget.existing?['id'];
-
-        if (id is! num) {
-          throw const FormatException(
-            'The existing activity has an invalid ID.',
-          );
-        }
-
-        activity = await api.updateActivity(
-          id.toInt(),
-          category: category,
-          type: type,
-          quantity: quantity,
-          date: _iso(_date),
-        );
-      } else {
-        activity = await api.createActivity(
-          category: category,
-          type: type,
-          quantity: quantity,
-          date: _iso(_date),
-        );
-      }
+      final activity = await api.createActivity(
+        category: category,
+        type: type,
+        quantity: quantity,
+        date: _iso(_date),
+      );
 
       if (!mounted) return;
 
@@ -343,11 +340,9 @@ class _LogActivityScreenState extends State<LogActivityScreen> {
           ? ' That is about ${rawCo2.toStringAsFixed(2)} kg CO₂.'
           : '';
 
-      final verb = _editing ? 'Updated' : 'Logged';
-
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text('$verb successfully.$co2Message'),
+          content: Text('Logged successfully.$co2Message'),
         ),
       );
 
@@ -357,13 +352,6 @@ class _LogActivityScreenState extends State<LogActivityScreen> {
 
       setState(() {
         _error = friendlyError(error);
-      });
-    } on FormatException {
-      if (!mounted) return;
-
-      setState(() {
-        _error = 'The activity data is invalid. '
-            'Please check the activity and try again.';
       });
     } catch (_) {
       if (!mounted) return;

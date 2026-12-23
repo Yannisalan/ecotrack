@@ -1,48 +1,104 @@
 services:
+  # Describes the deployed Render service (https://ecotrack-6ps8.onrender.com),
+  # which is configured in the dashboard. Editing this file changes nothing there
+  # unless a Render Blueprint is linked to the repository. Before linking one,
+  # read "Rollout order" in DEPLOY.md: these are the FINAL values, and the app
+  # refuses to start with them while DATABASE_URL still uses the owner role.
+  # The frontend rewrites /api/* to that origin, so the refresh cookie stays
+  # first-party and CORS is not exercised in production.
   - type: web
-    # Render derives the service URL from this name -> https://<name>.onrender.com
-    # (e.g. https://ecotrack-api.onrender.com). Put that URL in
-    # frontend/web/vercel.json as the PLACEHOLDER destination for /api/:path*.
-    name: ecotrack-api
+    name: ecotrack
+    region: singapore
     runtime: python
     plan: free
-    rootDir: backend
-    buildCommand: pip install -r requirements.txt
-    startCommand: gunicorn run:app --bind 0.0.0.0:$PORT --workers 1 --threads 4
-    healthCheckPath: /api/health
+    # Built from the repository root, where .python-version is.
+    buildCommand: pip install -r backend/requirements.txt
+    # The start command never runs migrations.
+    startCommand: cd backend && gunicorn "app:create_app()" --bind 0.0.0.0:$PORT --workers 1 --threads 4
+    # Readiness checks the database; /api/health remains a fast liveness probe.
+    healthCheckPath: /api/ready
     envVars:
+      # Render installs this exact interpreter. Keep it in step with
+      # .python-version and the CI workflow.
+      - key: PYTHON_VERSION
+        value: "3.12.7"
+      - key: ENVIRONMENT
+        value: production
+
+      # Runtime role: non-owner, non-superuser, DML only. Set in the dashboard.
       - key: DATABASE_URL
         sync: false
-      - key: CORS_ORIGINS
-        sync: false
+      # MIGRATION_DATABASE_URL is deliberately absent: the web service does not
+      # need the schema owner's credentials. Run migrations from a trusted machine.
+      # Production must refuse to serve as the schema owner.
+      - key: DB_ROLE_ENFORCEMENT
+        value: "true"
+
+      # Set in the dashboard. Never regenerate it: that signs every user out.
       - key: JWT_SECRET_KEY
-        generateValue: true
+        sync: false
       - key: JWT_COOKIE_SECURE
         value: "true"
       - key: FLASK_DEBUG
         value: "0"
-      # One trusted reverse proxy (Render's load balancer) in front of the app,
-      # so rate limiting keys on the real client IP.
+
+      # Exact frontend origin, because the deployment is same-origin behind
+      # Vercel's rewrite. A bare "*" is refused by the app.
+      - key: CORS_ORIGINS
+        sync: false
+
+      # Transactional email (password reset). Without these, mail is suppressed
+      # and tokens are never returned by the API.
+      - key: MAIL_SERVER
+        sync: false
+      # Render's free plan blocks outbound ports 25, 465 and 587. Use a provider
+      # that accepts STARTTLS on 2525, or a paid plan.
+      - key: MAIL_PORT
+        value: "2525"
+      - key: MAIL_USERNAME
+        sync: false
+      - key: MAIL_PASSWORD
+        sync: false
+      - key: MAIL_USE_TLS
+        value: "true"
+      - key: MAIL_USE_SSL
+        value: "false"
+      - key: MAIL_FROM
+        sync: false
+      - key: MAIL_SUPPRESS_SEND
+        value: "false"
+      - key: APP_BASE_URL
+        sync: false
+
+      # One trusted reverse proxy (Render's load balancer) so rate limiting
+      # keys on the real client IP.
       - key: PROXY_FIX_HOPS
         value: "1"
       - key: RATELIMIT_ENABLED
         value: "true"
       - key: RATELIMIT_DEFAULT
         value: "600 per minute"
+      - key: RATELIMIT_STORAGE_URI
+        sync: false
       - key: MAX_CONTENT_LENGTH
         value: "1048576"
-      # No SMTP integration exists, so reset tokens are NOT returned in the API
-      # response by default. Set to "true" only for a demo deployment.
+
+      # Consent is versioned; bump this only together with the published
+      # Terms/Privacy document, which forces every user to re-accept.
+      - key: POLICY_VERSION
+        value: "2026-10-21"
+      - key: LOG_LEVEL
+        value: "INFO"
+
+      # Reset tokens must never be echoed by a public deployment. Email is the
+      # only delivery channel.
       - key: RESET_TOKEN_IN_RESPONSE
         value: "false"
+
       # In-process APScheduler (daily token purge + optional reminders). ON only
-      # because the startCommand pins --workers 1: each gunicorn worker would
-      # otherwise start its own scheduler and jobs would run N times. If you
-      # scale to multiple workers, set this to "false" and move the jobs to an
-      # external cron (e.g. a Render cron job hitting an admin endpoint).
+      # because startCommand pins --workers 1. Scale workers -> move these jobs
+      # to an external cron and set both to "false".
       - key: ENABLE_SCHEDULER
         value: "true"
-      # Hourly in-process job that materializes reminders. Requires
-      # ENABLE_SCHEDULER=true. Keep "false" if you scale past a single worker.
       - key: REMINDER_SCHEDULER
         value: "true"

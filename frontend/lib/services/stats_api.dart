@@ -10,6 +10,10 @@ extension StatsApi on ApiService {
   Future<Map<String, dynamic>> getCompare(String period) =>
       request('GET', '/api/stats/compare', query: {'period': period});
 
+  /// `summary`, `score`, `recommendations` and `compare` in one response.
+  Future<Map<String, dynamic>> getDashboard(String period) =>
+      request('GET', '/api/stats/dashboard', query: {'period': period});
+
   Future<Map<String, dynamic>> getStreak() =>
       request('GET', '/api/stats/streak');
 

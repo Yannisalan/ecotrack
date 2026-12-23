@@ -91,7 +91,7 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
         actions: [
           if (provider.unread > 0)
             TextButton(
-              onPressed: provider.markAllRead,
+              onPressed: () => showIfFailed(context, provider.markAllRead()),
               child: const Text('Mark all read'),
             ),
         ],
@@ -107,7 +107,7 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
             if (provider.loading && provider.items.isEmpty)
               const Padding(
                 padding: EdgeInsets.all(40),
-                child: HomeSkeleton(),
+                child: HomeSkeleton(embedded: true),
               )
             else if (provider.error != null && provider.items.isEmpty)
               _ErrorState(message: provider.error!, onRetry: provider.load)
@@ -131,8 +131,14 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
                     notification: n,
                     accent: _accent(context, n['severity'] as String?),
                     icon: _icon(n['type'] as String?),
-                    onRead: () => provider.markRead(n['id'] as int),
-                    onDismiss: () => provider.dismiss(n['id'] as int),
+                    onRead: () => showIfFailed(
+                      context,
+                      provider.markRead(n['id'] as int),
+                    ),
+                    onDismiss: () => showIfFailed(
+                      context,
+                      provider.dismiss(n['id'] as int),
+                    ),
                   ),
                 ),
               ),

@@ -1,9 +1,9 @@
-import 'package:flutter/foundation.dart';
 import '../services/api_service.dart';
 import '../services/error_messages.dart';
 import '../services/insights_api.dart';
+import 'safe_notifier.dart';
 
-class InsightsProvider extends ChangeNotifier {
+class InsightsProvider extends SafeNotifier {
   final ApiService api;
   InsightsProvider(this.api);
 
