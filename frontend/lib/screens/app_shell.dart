@@ -265,6 +265,7 @@ class AppShellProviders extends StatelessWidget {
     final refresher = DerivedDataRefresher([...fromActivities, activityList]);
 
     history.reload = () => refresher.refresh([activityList]);
+    history.onPending = dashboard.addPending;
     history.onChanged = (change) {
       if (change != null) dashboard.applyChange(change);
       unawaited(refresher.refresh(fromActivities));

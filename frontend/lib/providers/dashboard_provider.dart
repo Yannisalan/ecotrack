@@ -11,6 +11,12 @@ class DashboardProvider extends SafeNotifier {
   String period = 'week'; // 'week' = last 7 days, 'month' = last 30 days
   bool loading = false;
   String? error;
+
+  /// Totals as last known from the server, and changes it has not confirmed.
+  Map<String, dynamic>? _confirmed;
+  final _pending = <Object, ActivityChange>{};
+
+  /// The totals to show: the confirmed ones with the pending changes on top.
   Map<String, dynamic>? summary;
   Map<String, dynamic>? score; // null when there is no data in the period
   Map<String, dynamic>? scoreExplanation;
@@ -65,11 +71,33 @@ class DashboardProvider extends SafeNotifier {
   void applyChange(ActivityChange change) {
     _revision++;
     _byPeriod.clear();
-    final current = summary;
-    if (current == null) return;
-    summary = _shift(_shift(current, change.before, -1), change.after, 1);
+    _confirmed = _apply(_confirmed, change);
+    _addUp();
     notifyListeners();
   }
+
+  /// Shows [change] while it is being saved. Call the result when the outcome
+  /// is known: it takes only this change back.
+  void Function() addPending(ActivityChange change) {
+    final key = Object(); // two changes may be equal
+    _pending[key] = change;
+    _addUp();
+    notifyListeners();
+    return () {
+      _pending.remove(key);
+      _addUp();
+      notifyListeners();
+    };
+  }
+
+  void _addUp() => summary = _pending.values.fold(_confirmed, _apply);
+
+  static Map<String, dynamic>? _apply(
+    Map<String, dynamic>? summary,
+    ActivityChange change,
+  ) => summary == null
+      ? null
+      : _shift(_shift(summary, change.before, -1), change.after, 1);
 
   /// [summary] with [activity] added (sign 1) or taken out (sign -1).
   static Map<String, dynamic> _shift(
@@ -140,7 +168,8 @@ class DashboardProvider extends SafeNotifier {
   }
 
   void _show(Map<String, dynamic> data) {
-    summary = data['summary'] as Map<String, dynamic>?;
+    _confirmed = data['summary'] as Map<String, dynamic>?;
+    _addUp();
     final scoreData = data['score'] as Map<String, dynamic>?;
     score = scoreData?['eco_score'] as Map<String, dynamic>?;
     scoreExplanation = scoreData?['explanation'] as Map<String, dynamic>?;

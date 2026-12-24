@@ -570,4 +570,71 @@ void main() {
     expect(find.textContaining('was not saved'), findsNothing);
     expectInSync();
   });
+
+  group('while a save is on its way', () {
+    testWidgets('the totals already include it', (tester) async {
+      await open(tester);
+      final history = read<HistoryProvider>();
+      final gate = Completer<void>();
+      for (final route in [
+        'POST /api/activities',
+        'PATCH /api/activities/1',
+        'DELETE /api/activities/2',
+      ]) {
+        backend.gates[route] = gate;
+      }
+      unawaited(history.create(_draft(4)));
+      expect((shownTotal(), shownEntries()), (7, 3));
+      unawaited(history.edit(1, _draft(9)));
+      unawaited(history.edit(1, _draft(10)));
+      expect((shownTotal(), shownEntries()), (16, 3));
+      unawaited(history.delete(2));
+      expect((shownTotal(), shownEntries()), (14, 2));
+      await tester.pump();
+      expect(find.textContaining('14'), findsWidgets);
+
+      gate.complete();
+      for (var frame = 0; frame < 20; frame++) {
+        await tester.pump(const Duration(milliseconds: 50));
+        expect(shownTotal(), 14, reason: 'frame $frame'); // never flickers
+      }
+      expect(backend.total, 14);
+      expectInSync();
+    });
+
+    testWidgets('a refusal puts only that change back', (tester) async {
+      await open(tester);
+      final history = read<HistoryProvider>();
+      backend.refused.add('DELETE /api/activities/2');
+      final gate = backend.gates['POST /api/activities'] = Completer();
+      unawaited(history.create(_draft(4)));
+      unawaited(history.delete(2));
+      expect(shownTotal(), 5);
+      await wait(tester);
+      expect((shownTotal(), shownEntries()), (7, 3));
+      gate.complete();
+      await wait(tester);
+      expectInSync();
+    });
+
+    testWidgets('an unfamiliar type counts now and weighs in later', (
+      tester,
+    ) async {
+      await open(tester);
+      final gate = backend.gates['POST /api/activities'] = Completer();
+      unawaited(
+        read<HistoryProvider>().create((
+          category: 'water',
+          type: 'bottled',
+          quantity: 4,
+          unit: 'litres',
+          date: _day,
+        )),
+      );
+      expect((shownTotal(), shownEntries()), (3, 3));
+      gate.complete();
+      await wait(tester);
+      expectInSync();
+    });
+  });
 }

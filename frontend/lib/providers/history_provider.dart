@@ -32,6 +32,11 @@ class HistoryProvider extends SafeNotifier {
   /// is not known what changed.
   void Function(ActivityChange? change)? onChanged;
 
+  /// Called when a change is shown before the server has confirmed it. The
+  /// CO2 of a new amount is an estimate. The returned function takes the
+  /// change back, and is called once the outcome is known.
+  void Function() Function(ActivityChange change)? onPending;
+
   /// Reloads this list after a request whose outcome is unknown. Replaceable
   /// so that a failed reload can be retried.
   late Future<void> Function() reload = load;
@@ -132,6 +137,11 @@ class HistoryProvider extends SafeNotifier {
   }) async {
     final preview = {'id': _list.temporaryId(), ..._preview(draft)};
     ActivityChange? change;
+    // Without an estimate at least the number of entries is right.
+    final settle = onPending?.call((
+      before: null,
+      after: {'co2_kg': 0, ...preview},
+    ));
     try {
       final saved = await _list.mutate(
         preview: (items) => _place(items, preview),
@@ -151,6 +161,7 @@ class HistoryProvider extends SafeNotifier {
           return _place(items, activity);
         },
       );
+      settle?.call();
       if (saved == null) {
         _checkServer(); // the connection may have dropped after it was saved
       } else {
@@ -158,6 +169,7 @@ class HistoryProvider extends SafeNotifier {
       }
       return (queued: saved == null, error: null, uncertain: false);
     } on ApiException catch (e) {
+      settle?.call();
       return (queued: false, error: _failed(e), uncertain: e.outcomeUnknown);
     }
   }
@@ -169,10 +181,15 @@ class HistoryProvider extends SafeNotifier {
     ActivityDraft draft,
   ) async {
     Map<String, dynamic>? before;
+    final shown = _find(items, id);
+    final preview = _preview(draft);
+    final settle = shown == null || preview['co2_kg'] == null
+        ? null
+        : onPending?.call((before: shown, after: {...shown, ...preview}));
     try {
       final saved = await _list.mutate(
         key: id,
-        preview: (items) => _replace(items, id, _preview(draft)),
+        preview: (items) => _replace(items, id, preview),
         request: () => api.updateActivity(
           id,
           category: draft.category,
@@ -185,9 +202,11 @@ class HistoryProvider extends SafeNotifier {
           return _replace(items, id, activity);
         },
       );
+      settle?.call();
       _changed(before == null ? null : (before: before, after: saved));
       return (activity: saved, error: null);
     } on ApiException catch (e) {
+      settle?.call();
       return (activity: null, error: _failed(e));
     }
   }
@@ -196,6 +215,10 @@ class HistoryProvider extends SafeNotifier {
   /// after the entry is back in the list.
   Future<String?> delete(int id) async {
     Map<String, dynamic>? before;
+    final shown = _find(items, id);
+    final settle = shown == null
+        ? null
+        : onPending?.call((before: shown, after: null));
     try {
       await _list.mutate(
         key: id,
@@ -207,9 +230,11 @@ class HistoryProvider extends SafeNotifier {
           return withoutId(items, id);
         },
       );
+      settle?.call();
       _changed(before == null ? null : (before: before, after: null));
       return null;
     } on ApiException catch (e) {
+      settle?.call();
       return _failed(e);
     }
   }
@@ -241,14 +266,31 @@ class HistoryProvider extends SafeNotifier {
 
   /// `pending` marks a row the server has not confirmed. It only ever exists
   /// in a preview, so it disappears with it.
-  static Map<String, dynamic> _preview(ActivityDraft draft) => {
+  Map<String, dynamic> _preview(ActivityDraft draft) => {
     'pending': true,
+    'co2_kg': ?_estimate(draft),
     'category': draft.category,
     'type': draft.type,
     'quantity': draft.quantity,
     'unit': draft.unit,
     'date': draft.date,
   };
+
+  /// CO2 is proportional to the amount, so another entry of the same type tells
+  /// what this one will be. Null when there is none to go by.
+  double? _estimate(ActivityDraft draft) {
+    for (final item in items) {
+      final quantity = item['quantity'] as num? ?? 0;
+      final kg = item['co2_kg'] as num?;
+      if (item['category'] == draft.category &&
+          item['type'] == draft.type &&
+          quantity > 0 &&
+          kg != null) {
+        return kg / quantity * draft.quantity;
+      }
+    }
+    return null;
+  }
 
   List<Map<String, dynamic>> _replace(
     List<Map<String, dynamic>> items,
