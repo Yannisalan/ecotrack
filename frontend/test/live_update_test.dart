@@ -13,6 +13,7 @@ import 'package:ecotrack_app/providers/auth_provider.dart';
 import 'package:ecotrack_app/providers/dashboard_provider.dart';
 import 'package:ecotrack_app/providers/goals_provider.dart';
 import 'package:ecotrack_app/providers/history_provider.dart';
+import 'package:ecotrack_app/providers/insights_provider.dart';
 import 'package:ecotrack_app/providers/settings_provider.dart';
 import 'package:ecotrack_app/screens/app_shell.dart';
 import 'package:ecotrack_app/services/api_service.dart';
@@ -41,6 +42,9 @@ class Backend {
 
   /// Routes that wait, after computing their answer, until released.
   final gates = <String, Completer<void>>{};
+
+  /// Extra waiting time for each request, before it is carried out.
+  Future<void> Function()? delay;
 
   Map<String, dynamic> add({double kg = 1, String date = _day}) {
     final activity = {
@@ -110,6 +114,15 @@ class Backend {
         final goal = {...body, 'id': _nextId++, 'status': 'active'};
         goals.add(goal.cast<String, dynamic>());
         return goal;
+      case 'GET /api/activities/options':
+        return {
+          'categories': {
+            'water': {
+              'unit': 'litres',
+              'types': ['tap'],
+            },
+          },
+        };
       case 'GET /api/challenges':
         return {'challenges': <Object>[]};
       case 'GET /api/insights':
@@ -124,6 +137,7 @@ class Backend {
     client: MockClient((req) async {
       final route = '${req.method} ${req.url.path}';
       requests.add(route);
+      await delay?.call();
       if (refused.contains(route)) {
         return http.Response('{"error": "Not valid."}', 400);
       }
@@ -488,12 +502,72 @@ void main() {
     final refresher = DerivedDataRefresher([
       RefreshSource(() async => loads++, failed: () => false),
     ], now: () => now);
-    now = now.add(const Duration(seconds: 119));
+    now = now.add(const Duration(seconds: 299));
     await refresher.ensureFresh();
     expect(loads, 0);
     now = now.add(const Duration(seconds: 1));
     await refresher.ensureFresh();
     await refresher.ensureFresh();
     expect(loads, 1);
+  });
+
+  group('a server that answers one request at a time', () {
+    /// Every request takes a second and waits for all those sent before it.
+    void makeSlow(Backend backend) {
+      var last = Future<void>.value();
+      backend.delay = () =>
+          last = last.then((_) => Future.delayed(const Duration(seconds: 1)));
+    }
+
+    testWidgets('does not make a save wait for a refresh', (tester) async {
+      await open(tester);
+      makeSlow(backend);
+      unawaited(read<DerivedDataRefresher>().refresh()); // seven requests
+      await tester.pump(const Duration(milliseconds: 100));
+      unawaited(read<HistoryProvider>().create(_draft(4)));
+      await wait(tester, 4); // two reads were on their way, then the save
+      expect(read<HistoryProvider>().items.first['pending'], isNull);
+      expect(shownTotal(), 7);
+      await wait(tester, 20);
+      expectInSync();
+    });
+
+    testWidgets('still opens the form at once', (tester) async {
+      await open(tester);
+      final gate = backend.gates['GET /api/insights'] = Completer();
+      backend.gates['GET /api/goals'] = gate;
+      unawaited(read<InsightsProvider>().load());
+      unawaited(read<GoalsProvider>().load()); // both read slots are taken
+      final options = backend.api.request(
+        'GET',
+        '/api/activities/options',
+        auth: false,
+      );
+      await wait(tester);
+      expect(backend.count('GET /api/activities/options'), 1);
+      gate.complete();
+      await options;
+    });
+  });
+
+  testWidgets('a "not saved" message goes once a later save works', (
+    tester,
+  ) async {
+    await open(tester);
+    Future<void> log() async {
+      await tester.tap(find.text('Log Action'));
+      await wait(tester);
+      await tester.tap(find.text('Save Activity'));
+      await wait(tester);
+    }
+
+    backend.refused.add('POST /api/activities');
+    await log();
+    await wait(tester, 10);
+    expect(find.textContaining('was not saved'), findsOneWidget);
+    backend.refused.clear();
+    await log();
+    expect(find.textContaining('was not saved'), findsNothing);
+    expectInSync();
   });
 }

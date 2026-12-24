@@ -119,6 +119,9 @@ class _AppShellState extends State<AppShell> {
       await offline.refreshCount();
       if (!mounted) return;
       ecoSnack(context, 'Saved offline — will sync when you are back online.');
+    } else if (mounted) {
+      // An earlier "not saved" stays up until closed; it is wrong by now.
+      ScaffoldMessenger.of(context).hideCurrentSnackBar();
     }
   }
 

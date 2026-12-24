@@ -38,7 +38,7 @@ class RefreshSource {
 class DerivedDataRefresher {
   DerivedDataRefresher(
     this._sources, {
-    this.maxAge = const Duration(minutes: 2),
+    this.maxAge = const Duration(minutes: 5),
     this.retryDelays = const [Duration(seconds: 2), Duration(seconds: 6)],
     DateTime Function() now = DateTime.now,
   }) : _now = now,

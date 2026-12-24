@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import '../config.dart';
 import 'error_messages.dart';
+import 'request_gate.dart';
 import 'token_store.dart';
 
 class ApiException implements ApiError {
@@ -56,6 +57,7 @@ class ApiService {
   static const _timeoutMessage = ErrorMessages.timeout;
 
   final http.Client _client;
+  final _gate = RequestGate();
   late final SessionStore _store;
 
   /// True when the web refresh token is a first-party HttpOnly cookie, which
@@ -212,7 +214,7 @@ class ApiService {
     Map<String, String>? headers,
     bool allowRefresh = true,
   }) async {
-    final res = await _perform(
+    Future<http.Response> send() => _perform(
       method,
       path,
       body: body,
@@ -220,6 +222,13 @@ class ApiService {
       auth: auth,
       headers: headers,
     );
+    // Public data is what the user is waiting for right now, such as the
+    // choices in the form being opened, so it does not queue.
+    final res = switch ((method, auth)) {
+      ('GET', true) => await _gate.read(send),
+      ('GET', false) => await send(),
+      _ => await _gate.write(send),
+    };
     if (res.statusCode >= 200 && res.statusCode < 300) return res;
 
     if (res.statusCode == 401 && auth && allowRefresh) {
